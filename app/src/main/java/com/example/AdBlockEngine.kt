@@ -126,6 +126,29 @@ object AdBlockEngine {
 
             let wasAdShowing = false;
 
+            function clearMutedStorageFlag() {
+                try {
+                    ['yt-player-volume'].forEach(function(k) {
+                        [window.localStorage, window.sessionStorage].forEach(function(store) {
+                            if (!store) return;
+                            const raw = store.getItem(k);
+                            if (raw && raw.indexOf('"muted":true') !== -1) {
+                                const parsed = JSON.parse(raw);
+                                if (parsed && parsed.data) {
+                                    const d = typeof parsed.data === 'string' ? JSON.parse(parsed.data) : parsed.data;
+                                    if (d && d.muted) {
+                                        d.muted = false;
+                                        if (typeof d.volume === 'number' && d.volume <= 0) d.volume = 100;
+                                        parsed.data = typeof parsed.data === 'string' ? JSON.stringify(d) : d;
+                                        store.setItem(k, JSON.stringify(parsed));
+                                    }
+                                }
+                            }
+                        });
+                    });
+                } catch (e) {}
+            }
+
             function handleVideoAds() {
                 try {
                     const player = document.querySelector('#movie_player, .html5-video-player');
@@ -133,6 +156,9 @@ object AdBlockEngine {
                     const video = document.querySelector('video');
 
                     if (isAdShowing && video) {
+                        if (!wasAdShowing) {
+                            window._ymusicPreAdMuted = !!video.muted;
+                        }
                         wasAdShowing = true;
 
                         // 1. Immediately click any skip buttons if available
@@ -158,13 +184,16 @@ object AdBlockEngine {
                             }
                         } catch (e) {}
                     } else if (wasAdShowing && video) {
-                        // Ad finished: restore normal playback speed and unmute
+                        // Ad finished: restore normal playback speed and pre-ad mute state
                         wasAdShowing = false;
                         try {
                             if (video.playbackRate > 2.0) {
                                 video.playbackRate = 1.0;
                             }
-                            video.muted = false;
+                            video.muted = !!window._ymusicPreAdMuted;
+                            if (!window._ymusicPreAdMuted) {
+                                clearMutedStorageFlag();
+                            }
                         } catch (e) {}
                     }
 
@@ -244,10 +273,43 @@ object AdBlockEngine {
                     window.chrome = { app: {}, runtime: {}, loadTimes: function() {}, csi: function() {} };
                 }
 
-                // Unlock audio playback immediately on user tap for YouTube Music
-                document.addEventListener('click', function() {
+                // Track genuine user pointer/keyboard gestures so involuntary system/screen-off pauses are distinguished
+                ['pointerdown', 'touchstart', 'keydown'].forEach(function(evt) {
+                    document.addEventListener(evt, function() {
+                        window._ymusicLastUserInputTime = Date.now();
+                    }, { capture: true, passive: true });
+                });
+
+                // Unlock audio playback and prevent Tap-to-Unmute from stalling playback
+                document.addEventListener('click', function(e) {
+                    window._ymusicLastUserInputTime = Date.now();
                     const m = document.querySelector('video') || document.querySelector('audio');
-                    if (m && m.paused && window._ymusicShouldBePlaying) {
+                    const target = e && e.target;
+                    const unmuteBtn = target && target.closest ? target.closest('.ytp-unmute, .ytp-unmute-inner, .ytm-unmute, button[aria-label*="Unmute"], button[aria-label*="unmute"]') : null;
+                    if (unmuteBtn && m) {
+                        window._ymusicUserRequestedPause = false;
+                        window._ymusicShouldBePlaying = true;
+                        try {
+                            m.muted = false;
+                            if (m.volume === 0) m.volume = 1.0;
+                            const mp = document.querySelector('#movie_player, .html5-video-player');
+                            if (mp && typeof mp.unMute === 'function') mp.unMute();
+                        } catch (err) {}
+                        try {
+                            localStorage.removeItem('yt-player-volume');
+                            sessionStorage.removeItem('yt-player-volume');
+                        } catch (err) {}
+                        setTimeout(function() {
+                            try {
+                                m.muted = false;
+                                if (m.paused && !m.ended) {
+                                    m.play().catch(function(){});
+                                }
+                            } catch (err) {}
+                        }, 60);
+                        return;
+                    }
+                    if (m && m.paused && window._ymusicShouldBePlaying && !window._ymusicUserRequestedPause) {
                         m.play().catch(function(){});
                     }
                 }, { capture: true, passive: true });
@@ -336,10 +398,18 @@ object AdBlockEngine {
                     window._ymusicWasPlaying = true;
                     window._ymusicShouldBePlaying = true;
                     window._ymusicUserRequestedPause = false;
+                    window._ymusicAutoResumeCount = 0;
                 };
-                const onPause = function() {
-                    window._ymusicWasPlaying = false;
-                    window._ymusicShouldBePlaying = false;
+                const onPause = function(e) {
+                    const m = e && e.target;
+                    const recentInput = !window._ymusicScreenOff && (Date.now() - (window._ymusicLastUserInputTime || 0) < 1200);
+                    if (window._ymusicUserRequestedPause || (m && m.ended) || recentInput) {
+                        window._ymusicWasPlaying = false;
+                        window._ymusicShouldBePlaying = false;
+                        if (m && !m.ended) {
+                            window._ymusicUserRequestedPause = true;
+                        }
+                    }
                 };
 
                 const bindMediaEvents = function(mediaEl) {

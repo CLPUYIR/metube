@@ -45,4 +45,13 @@ class ExampleRobolectricTest {
     val foundB = com.example.data.downloader.StreamCaptureRegistry.getBestAudioStream("VIDEO_B_2222")
     org.junit.Assert.assertNull(foundB)
   }
+
+  @Test
+  fun `custom webview keeps window visibility visible`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val wv = YMusicCustomWebView(context)
+    wv.dispatchWindowVisibilityChanged(android.view.View.GONE)
+    wv.onScreenStateChanged(android.view.View.SCREEN_STATE_OFF)
+    assertEquals(android.view.View.VISIBLE, wv.windowVisibility)
+  }
 }

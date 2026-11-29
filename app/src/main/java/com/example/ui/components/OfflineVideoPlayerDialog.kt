@@ -210,8 +210,20 @@ fun OfflineVideoPlayerDialog(
             dismissOnClickOutside = false
         )
     ) {
-        // Configure Dialog window for true edge-to-edge immersive fullscreen
+        // Configure Dialog window for true edge-to-edge immersive fullscreen and keep-screen-on during playback
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        DisposableEffect(dialogWindow, isPlaying) {
+            if (dialogWindow != null) {
+                if (isPlaying) {
+                    dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+            onDispose {
+                dialogWindow?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
         DisposableEffect(dialogWindow) {
             if (dialogWindow != null) {
                 WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
@@ -253,7 +265,7 @@ fun OfflineVideoPlayerDialog(
                             player = exoPlayer
                             useController = false
                             this.resizeMode = resizeMode
-                            keepScreenOn = true
+                            keepScreenOn = isPlaying
                             layoutParams = FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -262,6 +274,7 @@ fun OfflineVideoPlayerDialog(
                         }
                     },
                     update = { playerView ->
+                        playerView.keepScreenOn = isPlaying
                         if (playerView.resizeMode != resizeMode) {
                             playerView.resizeMode = resizeMode
                         }

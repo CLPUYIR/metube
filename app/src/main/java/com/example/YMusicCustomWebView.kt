@@ -7,9 +7,9 @@ import android.webkit.WebView
 
 /**
  * Custom WebView inspired by YMusic's decompiled WebViewYtPlayer architecture:
- * Forces getWindowVisibility() to return View.VISIBLE and intercepts onWindowVisibilityChanged()
- * so Chromium's web engine never halts media playback, buffering, or JavaScript timers
- * when the screen is turned off or when the app is placed in the background.
+ * Spoofs visibility and screen-state callbacks so Chromium's web engine never halts
+ * media playback, buffering, or JavaScript timers when the screen is turned off
+ * or when the app is placed in the background.
  */
 class YMusicCustomWebView @JvmOverloads constructor(
     context: Context,
@@ -25,7 +25,15 @@ class YMusicCustomWebView @JvmOverloads constructor(
         super.onWindowVisibilityChanged(View.VISIBLE)
     }
 
+    override fun dispatchWindowVisibilityChanged(visibility: Int) {
+        super.dispatchWindowVisibilityChanged(View.VISIBLE)
+    }
+
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, View.VISIBLE)
+    }
+
+    override fun onScreenStateChanged(screenState: Int) {
+        super.onScreenStateChanged(View.SCREEN_STATE_ON)
     }
 }

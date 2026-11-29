@@ -206,7 +206,6 @@ class MediaPlaybackService : MediaSessionService(), AudioManager.OnAudioFocusCha
             e.printStackTrace()
         }
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        requestAudioFocus()
 
         val audioAttributes = androidx.media3.common.AudioAttributes.Builder()
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -396,6 +395,7 @@ class MediaPlaybackService : MediaSessionService(), AudioManager.OnAudioFocusCha
             isPlayingOffline = false
             stopProgressTracking()
             _playbackInfo.value = PlaybackInfo()
+            abandonAudioFocus()
             releaseWakeLock()
         }
     }
@@ -529,7 +529,6 @@ class MediaPlaybackService : MediaSessionService(), AudioManager.OnAudioFocusCha
 
     fun updatePlaybackState(isPlaying: Boolean) {
         if (isPlaying) {
-            requestAudioFocus()
             acquireWakeLock()
             acquireWifiLock()
             if (isPlayingOffline) {
@@ -578,18 +577,26 @@ class MediaPlaybackService : MediaSessionService(), AudioManager.OnAudioFocusCha
         }
     }
 
+    private fun abandonAudioFocus() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(this)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
     override fun onAudioFocusChange(focusChange: Int) {
+        // Only manage audio focus for offline ExoPlayer; WebView manages its own audio focus natively.
+        if (!isPlayingOffline) return
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                if (isPlayingOffline) internalPlayer.pause() else transportActionCallback?.invoke(ACTION_PAUSE)
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                // For transient losses (e.g. navigation prompt), pause temporarily if offline
-                if (isPlayingOffline) internalPlayer.pause()
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                if (isPlayingOffline) internalPlayer.play() else transportActionCallback?.invoke(ACTION_PLAY)
-            }
+            AudioManager.AUDIOFOCUS_LOSS -> internalPlayer.pause()
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> internalPlayer.pause()
+            AudioManager.AUDIOFOCUS_GAIN -> internalPlayer.play()
         }
     }
 
@@ -686,6 +693,7 @@ class MediaPlaybackService : MediaSessionService(), AudioManager.OnAudioFocusCha
             unregisterReceiver(serviceScreenReceiver)
         } catch (_: Exception) {}
         try {
+            abandonAudioFocus()
             releaseWakeLock()
             releaseWifiLock()
             internalPlayer.release()

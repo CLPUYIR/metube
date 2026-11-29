@@ -169,8 +169,9 @@ class JsMediaBridge(
                         info.isPlaying = !video.paused && !video.ended && video.readyState > 1;
                         if (info.isPlaying) {
                             window._ymusicShouldBePlaying = true;
+                            window._ymusicWasPlaying = true;
                             window._ymusicUserRequestedPause = false;
-                        } else {
+                        } else if (video.ended || window._ymusicUserRequestedPause) {
                             window._ymusicShouldBePlaying = false;
                         }
                         const hasFiniteDuration = isFinite(video.duration) && !isNaN(video.duration) && video.duration > 0;
@@ -209,9 +210,12 @@ class JsMediaBridge(
                                 if (st === 1) {
                                     info.isPlaying = true;
                                     window._ymusicShouldBePlaying = true;
-                                } else if (st === 2 || st === 0) {
+                                    window._ymusicWasPlaying = true;
+                                } else if (st === 0 || (st === 2 && window._ymusicUserRequestedPause)) {
                                     info.isPlaying = false;
                                     window._ymusicShouldBePlaying = false;
+                                } else if (st === 2) {
+                                    info.isPlaying = false;
                                 }
                             }
                             if (typeof moviePlayer.getPlayerResponse === 'function') {
@@ -416,19 +420,32 @@ class JsMediaBridge(
                         ['play', 'playing'].forEach(function(evt) {
                             video.addEventListener(evt, function() {
                                 window._ymusicShouldBePlaying = true;
+                                window._ymusicWasPlaying = true;
                                 window._ymusicUserRequestedPause = false;
+                                window._ymusicAutoResumeCount = 0;
                                 harvestMetadata();
                             }, { passive: true });
                         });
                         video.addEventListener('pause', function() {
-                            if (window._ymusicUserRequestedPause) {
+                            const recentInput = !window._ymusicScreenOff && (Date.now() - (window._ymusicLastUserInputTime || 0) < 1200);
+                            if (window._ymusicUserRequestedPause || video.ended || recentInput) {
                                 window._ymusicShouldBePlaying = false;
+                                window._ymusicWasPlaying = false;
+                                if (!video.ended) {
+                                    window._ymusicUserRequestedPause = true;
+                                }
                             } else if (window._ymusicShouldBePlaying) {
-                                setTimeout(function() {
-                                    if (!window._ymusicUserRequestedPause && video.paused) {
-                                        video.play().catch(function(){});
-                                    }
-                                }, 50);
+                                const count = (window._ymusicAutoResumeCount || 0) + 1;
+                                window._ymusicAutoResumeCount = count;
+                                if (count <= 6) {
+                                    [50, 250].forEach(function(ms) {
+                                        setTimeout(function() {
+                                            if (!window._ymusicUserRequestedPause && window._ymusicShouldBePlaying && video.paused && !video.ended) {
+                                                video.play().catch(function(){});
+                                            }
+                                        }, ms);
+                                    });
+                                }
                             }
                             harvestMetadata();
                         }, { passive: true });

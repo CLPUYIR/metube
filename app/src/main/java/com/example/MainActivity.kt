@@ -107,20 +107,7 @@ class MainActivity : ComponentActivity() {
                 Intent.ACTION_SCREEN_OFF -> {
                     playbackService?.acquireWakeLock()
                     playbackService?.acquireWifiLock()
-                    webView?.evaluateJavascript(
-                        """
-                        (function() {
-                            window._ymusicScreenOff = true;
-                            const v = document.querySelector('video') || document.querySelector('audio');
-                            if (v && !v.ended && (window._ymusicWasPlaying || window._ymusicShouldBePlaying)) {
-                                if (v.paused) {
-                                    v.play().catch(function(){});
-                                }
-                            }
-                        })();
-                        """.trimIndent(),
-                        null
-                    )
+                    ensureBackgroundWebPlayback(isScreenOff = true)
                 }
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_USER_PRESENT -> {
@@ -136,6 +123,27 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun ensureBackgroundWebPlayback(isScreenOff: Boolean) {
+        val script = """
+            (function() {
+                ${if (isScreenOff) "window._ymusicScreenOff = true;" else ""}
+                function ensurePlaying() {
+                    const v = document.querySelector('video') || document.querySelector('audio');
+                    if (v && !v.ended && !window._ymusicUserRequestedPause && (window._ymusicWasPlaying || window._ymusicShouldBePlaying)) {
+                        if (v.paused) {
+                            v.play().catch(function(){});
+                        }
+                    }
+                }
+                ensurePlaying();
+                [150, 450, 1000].forEach(function(ms) {
+                    setTimeout(ensurePlaying, ms);
+                });
+            })();
+        """.trimIndent()
+        webView?.evaluateJavascript(script, null)
     }
 
     fun enterPictureInPicture() {
@@ -273,6 +281,9 @@ class MainActivity : ComponentActivity() {
             (playbackService?.isPlayingOffline == true && playbackService?.internalPlayer?.isPlaying == true)) {
             playbackService?.acquireWakeLock()
             playbackService?.acquireWifiLock()
+        }
+        if (playbackService?.isPlayingOffline != true) {
+            ensureBackgroundWebPlayback(isScreenOff = false)
         }
     }
 
@@ -500,6 +511,25 @@ fun YMusicRootApp(
         }
     }
 
+    val activity = context as? ComponentActivity
+
+    // Prevent display from turning off on idle sleep timeout while actively playing or in fullscreen
+    DisposableEffect(isPlayingNow, customVideoView, internalWebView) {
+        val keepAwake = isPlayingNow || customVideoView != null
+        activity?.window?.let { win ->
+            if (keepAwake) {
+                win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+        internalWebView?.keepScreenOn = keepAwake
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            internalWebView?.keepScreenOn = false
+        }
+    }
+
     // Dedicated Picture-in-Picture Mode Overlay
     if (isInPiPMode) {
         Box(
@@ -593,7 +623,6 @@ fun YMusicRootApp(
         return
     }
 
-    val activity = context as? ComponentActivity
     val fullscreenContainer = remember(activity) {
         activity?.let { act ->
             FrameLayout(act).apply {
