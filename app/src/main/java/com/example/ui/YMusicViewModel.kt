@@ -49,6 +49,9 @@ class YMusicViewModel(application: Application) : AndroidViewModel(application) 
     private var currentQueueIndex = -1
 
     init {
+        viewModelScope.launch {
+            repository.downloadManager.cleanupStaleDownloads()
+        }
         // Pre-seed a welcome playlist if empty on first launch
         viewModelScope.launch {
             playlists.first() // wait for initial emission
@@ -179,7 +182,6 @@ class YMusicViewModel(application: Application) : AndroidViewModel(application) 
                 formatOption = resolvedOption,
                 isVideo = resolvedOption.isVideo
             )
-            onComplete(true)
         } catch (e: Exception) {
             android.util.Log.e("YMusicViewModel", "Failed starting download service: ${e.message}", e)
             viewModelScope.launch {
@@ -195,6 +197,37 @@ class YMusicViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 onComplete(result.isSuccess)
             }
+        }
+    }
+
+    fun retryDownload(download: DownloadEntity) {
+        val pathLower = download.localFilePath.lowercase()
+        val titleLower = download.title.lowercase()
+        val option = when {
+            pathLower.endsWith(".mp4") || pathLower.endsWith(".webm") || titleLower.contains("720p") || titleLower.contains("360p") -> {
+                if (titleLower.contains("360p") || pathLower.contains("360p")) {
+                    com.example.ui.components.DownloadFormatOption.VIDEO_360P
+                } else {
+                    com.example.ui.components.DownloadFormatOption.VIDEO_720P
+                }
+            }
+            pathLower.endsWith(".mp3") || titleLower.contains("mp3") -> {
+                com.example.ui.components.DownloadFormatOption.AUDIO_MP3
+            }
+            else -> com.example.ui.components.DownloadFormatOption.AUDIO_M4A
+        }
+
+        viewModelScope.launch {
+            repository.deleteDownload(download)
+            downloadTrack(
+                title = download.title.replace(Regex("\\s*\\[(HD 720p|360p|MP3|Audio)\\]$", RegexOption.IGNORE_CASE), "").trim(),
+                artist = download.artist,
+                duration = download.duration,
+                sourceUrl = download.sourceUrl,
+                thumbnailUrl = download.thumbnailUrl,
+                formatOption = option,
+                isVideo = option.isVideo
+            )
         }
     }
 

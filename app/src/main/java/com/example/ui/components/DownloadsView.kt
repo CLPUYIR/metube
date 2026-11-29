@@ -9,6 +9,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -42,6 +45,7 @@ fun DownloadsView(
     service: MediaPlaybackService?,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val downloads by viewModel.downloads.collectAsState()
     val totalStorageBytes by viewModel.totalStorageUsed.collectAsState()
     val downloadProgress by viewModel.currentDownloadProgress.collectAsState()
@@ -51,7 +55,11 @@ fun DownloadsView(
     val completedDownloads = remember(downloads) {
         downloads.filter { it.status.equals("COMPLETED", ignoreCase = true) }
     }
-    val isDownloadingActive = downloadProgress != null || activeTask != null
+    val failedDownloads = remember(downloads) {
+        downloads.filter { it.status.equals("FAILED", ignoreCase = true) }
+    }
+    val isDownloadingActive = downloadProgress != null ||
+        (activeTask != null && activeTask?.isCompleted == false && activeTask?.isFailed == false)
     val effectivePercent = downloadProgress ?: activeTask?.progress ?: 10
 
     var showClearDialog by remember { mutableStateOf(false) }
@@ -249,7 +257,7 @@ fun DownloadsView(
         Spacer(modifier = Modifier.height(12.dp))
 
         // Downloads List
-        if (completedDownloads.isEmpty()) {
+        if (completedDownloads.isEmpty() && failedDownloads.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -293,15 +301,16 @@ fun DownloadsView(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(completedDownloads) { download ->
-                    val isVideoItem = download.localFilePath.endsWith(".mp4", ignoreCase = true) ||
-                            download.localFilePath.endsWith(".webm", ignoreCase = true) ||
-                            download.title.contains("Video", ignoreCase = true)
+                items(completedDownloads, key = { it.id }) { download ->
+                    val isVideoItem = isDownloadVideoFile(download)
 
                     DownloadItemRow(
                         download = download,
                         onPlay = {
-                            if (isVideoItem) {
+                            val fileExists = resolveDownloadFile(context, download).exists()
+                            if (!fileExists) {
+                                Toast.makeText(context, "Downloaded file is missing from storage.", Toast.LENGTH_SHORT).show()
+                            } else if (isVideoItem) {
                                 activeVideoToPlay = download
                             } else {
                                 viewModel.playOfflineDownload(download, service)
@@ -310,6 +319,28 @@ fun DownloadsView(
                         onAddToPlaylist = { trackToAddToPlaylist = download },
                         onDelete = { viewModel.deleteDownload(download) }
                     )
+                }
+
+                if (failedDownloads.isNotEmpty()) {
+                    item(key = "failed_header") {
+                        Text(
+                            text = "Failed Downloads (${failedDownloads.size})",
+                            color = Color(0xFFEF9A9A),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                        )
+                    }
+                    items(failedDownloads, key = { "failed_${it.id}" }) { failed ->
+                        FailedDownloadRow(
+                            download = failed,
+                            onRetry = {
+                                Toast.makeText(context, "Retrying download...", Toast.LENGTH_SHORT).show()
+                                viewModel.retryDownload(failed)
+                            },
+                            onDelete = { viewModel.deleteDownload(failed) }
+                        )
+                    }
                 }
             }
         }
@@ -390,13 +421,24 @@ fun DownloadsView(
                     onClick = {
                         val inputUrl = manualDownloadUrl.trim()
                         if (inputUrl.isNotEmpty()) {
+                            val selectedOption = if (isVideoDownloadMode) {
+                                DownloadFormatOption.VIDEO_720P
+                            } else {
+                                DownloadFormatOption.AUDIO_M4A
+                            }
+                            Toast.makeText(
+                                context,
+                                if (isVideoDownloadMode) "Starting video download in background..." else "Starting audio download in background...",
+                                Toast.LENGTH_SHORT
+                            ).show()
                             viewModel.downloadTrack(
                                 title = if (isVideoDownloadMode) "Downloaded Video" else "Downloaded Track",
                                 artist = "MeTube Offline",
-                                duration = "3:30",
+                                duration = "0:00",
                                 sourceUrl = inputUrl,
                                 thumbnailUrl = "",
                                 directStreamUrl = "",
+                                formatOption = selectedOption,
                                 isVideo = isVideoDownloadMode
                             )
                             manualDownloadUrl = ""
@@ -469,6 +511,82 @@ fun DownloadsView(
     }
 }
 
+private fun isDownloadVideoFile(download: DownloadEntity): Boolean {
+    val path = download.localFilePath.lowercase()
+    return path.endsWith(".mp4") ||
+        path.endsWith(".webm") ||
+        path.endsWith(".mkv") ||
+        download.title.contains("[HD 720p]", ignoreCase = true) ||
+        download.title.contains("[360p]", ignoreCase = true)
+}
+
+private fun resolveDownloadFile(context: android.content.Context, download: DownloadEntity): File {
+    val direct = File(download.localFilePath)
+    if (direct.exists()) return direct
+    val musicDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+    val fallback = File(musicDir, direct.name)
+    return if (fallback.exists()) fallback else direct
+}
+
+@Composable
+fun FailedDownloadRow(
+    download: DownloadEntity,
+    onRetry: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xFF241616),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.ErrorOutline,
+                contentDescription = null,
+                tint = Color(0xFFEF5350),
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = download.title,
+                    color = Color.White,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Download failed • Tap retry",
+                    color = Color(0xFFEF9A9A),
+                    fontSize = 11.sp
+                )
+            }
+            IconButton(onClick = onRetry, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Retry Download",
+                    tint = Color(0xFF81C784),
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = Icons.Default.DeleteOutline,
+                    contentDescription = "Remove",
+                    tint = Color.Gray,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun DownloadItemRow(
     download: DownloadEntity,
@@ -477,9 +595,7 @@ fun DownloadItemRow(
     onDelete: () -> Unit
 ) {
     val context = LocalContext.current
-    val isVideo = download.localFilePath.endsWith(".mp4", ignoreCase = true) ||
-            download.localFilePath.endsWith(".webm", ignoreCase = true) ||
-            download.title.contains("Video", ignoreCase = true)
+    val isVideo = isDownloadVideoFile(download)
 
     Surface(
         shape = RoundedCornerShape(10.dp),
@@ -634,7 +750,7 @@ fun DownloadItemRow(
                     modifier = Modifier.size(36.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.OpenInNew,
+                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                         contentDescription = "Open in Gallery/Phone Storage",
                         tint = Color(0xFF64B5F6),
                         modifier = Modifier.size(20.dp)
@@ -644,7 +760,7 @@ fun DownloadItemRow(
                 // Add to playlist
                 IconButton(onClick = onAddToPlaylist, modifier = Modifier.size(36.dp)) {
                     Icon(
-                        imageVector = Icons.Default.PlaylistAdd,
+                        imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
                         contentDescription = "Add to playlist",
                         tint = Color.LightGray,
                         modifier = Modifier.size(22.dp)
@@ -717,7 +833,7 @@ fun AddToPlaylistDialog(
                     }
                 }
 
-                Divider(color = Color(0xFF333333), modifier = Modifier.padding(vertical = 4.dp))
+                HorizontalDivider(color = Color(0xFF333333), modifier = Modifier.padding(vertical = 4.dp))
 
                 if (playlists.isEmpty()) {
                     Text("No playlists created yet.", color = Color.Gray, fontSize = 13.sp)
@@ -739,7 +855,7 @@ fun AddToPlaylistDialog(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.QueueMusic,
+                                        imageVector = Icons.AutoMirrored.Filled.QueueMusic,
                                         contentDescription = null,
                                         tint = Color(0xFFE50914),
                                         modifier = Modifier.size(20.dp)

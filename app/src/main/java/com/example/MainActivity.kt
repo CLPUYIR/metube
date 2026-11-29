@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
@@ -19,6 +20,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -86,6 +88,7 @@ import com.example.ui.components.NowPlayingSheet
 import com.example.ui.components.PlaylistsView
 import com.example.ui.components.SleepTimerDialog
 import com.example.ui.theme.MyApplicationTheme
+import com.example.data.downloader.OfflineDownloadService
 import com.example.data.downloader.StreamCaptureRegistry
 import com.example.data.downloader.StreamUrlResolver
 
@@ -363,7 +366,7 @@ fun YMusicRootApp(
     val playbackInfo by (service?.playbackInfo?.collectAsState() ?: remember { mutableStateOf(PlaybackInfo()) })
     val sleepTimerSeconds by (service?.sleepTimerSecondsRemaining?.collectAsState() ?: remember { mutableStateOf(null) })
 
-    val isOfflineActive = service?.isPlayingOffline == true && service.internalPlayer.isPlaying && (currentTab != MainNavTab.STREAM || (!activeTrack.isPlaying && activeTrack.title.isEmpty()))
+    val isOfflineActive = service?.isPlayingOffline == true && (currentTab != MainNavTab.STREAM || (!activeTrack.isPlaying && activeTrack.title.isEmpty()))
     val displayTitle = if (isOfflineActive) {
         playbackInfo.title.ifEmpty { service?.currentOfflineTitle?.ifEmpty { "Offline Track" } ?: "Offline Track" }
     } else {
@@ -394,23 +397,23 @@ fun YMusicRootApp(
 
     val downloadedFormatsForCurrentTrack = remember(completedDownloads, titleToMatch, urlToMatch) {
         val matching = completedDownloads.filter {
+            val cleanDbTitle = it.title.replace(Regex("\\s*\\[(HD 720p|360p|MP3|Audio)\\]$", RegexOption.IGNORE_CASE), "").trim()
             (urlToMatch.isNotEmpty() && it.sourceUrl == urlToMatch) ||
-            (titleToMatch.isNotEmpty() && it.title.equals(titleToMatch, ignoreCase = true)) ||
-            (titleToMatch.isNotEmpty() && it.title.startsWith(titleToMatch, ignoreCase = true)) ||
-            (titleToMatch.isNotEmpty() && titleToMatch.startsWith(it.title, ignoreCase = true))
+                (titleToMatch.isNotEmpty() && (it.title.equals(titleToMatch, ignoreCase = true) || cleanDbTitle.equals(titleToMatch, ignoreCase = true)))
         }
         val set = mutableSetOf<DownloadFormatOption>()
         for (d in matching) {
             val path = d.localFilePath.lowercase()
             val t = d.title.lowercase()
-            if (path.endsWith(".m4a") || (!path.endsWith(".mp4") && !path.endsWith(".webm") && !t.contains("video"))) {
-                if (path.endsWith(".mp3") || t.contains("mp3")) {
+            val isVid = path.endsWith(".mp4") || path.endsWith(".webm") ||
+                t.contains("[hd 720p]") || t.contains("[360p]")
+            if (!isVid) {
+                if (path.endsWith(".mp3") || t.contains("[mp3]") || t.contains("[audio]")) {
                     set.add(DownloadFormatOption.AUDIO_MP3)
                 } else {
                     set.add(DownloadFormatOption.AUDIO_M4A)
                 }
-            }
-            if (path.endsWith(".mp4") || path.endsWith(".webm") || t.contains("video") || t.contains("720p") || t.contains("360p")) {
+            } else {
                 if (t.contains("360p") || path.contains("360p")) {
                     set.add(DownloadFormatOption.VIDEO_360P)
                 } else {
@@ -443,16 +446,38 @@ fun YMusicRootApp(
     val onTogglePlayPause: () -> Unit = {
         val next = !isPlayingNow
         optimisticIsPlaying = next
-        if (isOfflineActive && service?.internalPlayer?.isPlaying == true) {
-            service.internalPlayer.pause()
-        } else if (isOfflineActive && currentTab != MainNavTab.STREAM) {
-            service?.internalPlayer?.play()
+        if (isOfflineActive) {
+            if (service?.internalPlayer?.isPlaying == true) {
+                service.internalPlayer.pause()
+            } else {
+                service?.internalPlayer?.play()
+            }
         } else {
             service?.stopOfflinePlayback()
             if (next) {
                 JsMediaBridge.resumeWebPlayback(internalWebView)
             } else {
                 JsMediaBridge.pauseWebPlayback(internalWebView)
+            }
+        }
+    }
+
+    // Observe real background download completions/failures for accurate user feedback
+    LaunchedEffect(Unit) {
+        OfflineDownloadService.downloadEvents.collect { event ->
+            if (event.isCompleted) {
+                Toast.makeText(
+                    context,
+                    if (event.formatOption.isVideo) "Saved video \"${event.title}\" to Gallery & Storage!"
+                    else "Saved song \"${event.title}\" to Music Library & Storage!",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else if (event.isFailed) {
+                Toast.makeText(
+                    context,
+                    "Download failed for \"${event.title}\": ${event.errorMessage ?: "Stream unavailable"}",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
@@ -569,26 +594,103 @@ fun YMusicRootApp(
     }
 
     val activity = context as? ComponentActivity
-    DisposableEffect(customVideoView) {
-        if (customVideoView != null) {
-            activity?.let { act ->
-                val window = act.window
-                val insetsController = WindowCompat.getInsetsController(window, window.decorView)
-                insetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                insetsController.hide(WindowInsetsCompat.Type.systemBars())
-            }
-        } else {
-            activity?.let { act ->
-                val window = act.window
-                val insetsController = WindowCompat.getInsetsController(window, window.decorView)
-                insetsController.show(WindowInsetsCompat.Type.systemBars())
+    val fullscreenContainer = remember(activity) {
+        activity?.let { act ->
+            FrameLayout(act).apply {
+                setBackgroundColor(android.graphics.Color.BLACK)
+                isClickable = true
+                isFocusable = true
+                isFocusableInTouchMode = true
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             }
         }
+    }
+
+    val exitWebFullscreen: () -> Unit = {
+        val cb = customViewCallback
+        val view = customVideoView
+        customViewCallback = null
+        customVideoView = null
+        (view?.parent as? ViewGroup)?.removeView(view)
+        try {
+            cb?.onCustomViewHidden()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        JsMediaBridge.exitVideoFullscreen(internalWebView)
+    }
+
+    DisposableEffect(customVideoView, isInPiPMode) {
+        val view = customVideoView
+        val container = fullscreenContainer
+        val decorGroup = activity?.window?.decorView as? ViewGroup
+
+        if (view != null && !isInPiPMode && activity != null && container != null && decorGroup != null) {
+            val window = activity.window
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+            insetsController.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            insetsController.hide(WindowInsetsCompat.Type.systemBars())
+
+            container.removeAllViews()
+            (view.parent as? ViewGroup)?.removeView(view)
+            container.addView(
+                view,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            if (container.parent !== decorGroup) {
+                (container.parent as? ViewGroup)?.removeView(container)
+                decorGroup.addView(container)
+            }
+            container.visibility = View.VISIBLE
+            container.bringToFront()
+
+            JsMediaBridge.queryVideoIsPortrait(internalWebView) { isPortrait ->
+                if (!isPortrait && customVideoView != null && !isInPiPMode) {
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+            }
+        } else {
+            container?.removeAllViews()
+            (container?.parent as? ViewGroup)?.removeView(container)
+            activity?.let { act ->
+                val window = act.window
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+                    }
+                }
+                val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+                insetsController.show(WindowInsetsCompat.Type.systemBars())
+                if (!isInPiPMode) {
+                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+
         onDispose {
+            container?.removeAllViews()
+            (container?.parent as? ViewGroup)?.removeView(container)
             activity?.let { act ->
                 val window = act.window
                 val insetsController = WindowCompat.getInsetsController(window, window.decorView)
                 insetsController.show(WindowInsetsCompat.Type.systemBars())
+                if (!isInPiPMode) {
+                    act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
             }
         }
     }
@@ -596,9 +698,7 @@ fun YMusicRootApp(
     // Handle back button
     BackHandler(enabled = customVideoView != null || showFullPlayerSheet || showSleepTimerDialog || selectedPlaylist != null || (currentTab == MainNavTab.STREAM && canGoBack) || currentTab != MainNavTab.STREAM || isSearchExpanded) {
         if (customVideoView != null) {
-            customViewCallback?.onCustomViewHidden()
-            customVideoView = null
-            customViewCallback = null
+            exitWebFullscreen()
         } else if (showFullPlayerSheet) {
             showFullPlayerSheet = false
         } else if (showSleepTimerDialog) {
@@ -721,6 +821,21 @@ fun YMusicRootApp(
                                 }
                             }
 
+                            // Fullscreen button for video modes
+                            if (streamMode == ActiveStreamMode.VIDEOS || streamMode == ActiveStreamMode.LIVE) {
+                                IconButton(
+                                    onClick = { JsMediaBridge.enterVideoFullscreen(internalWebView) },
+                                    modifier = Modifier.size(32.dp).testTag("top_bar_fullscreen_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Fullscreen,
+                                        contentDescription = "Fullscreen",
+                                        tint = Color.LightGray,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+
                             // Picture in Picture button
                             IconButton(
                                 onClick = onEnterPiP,
@@ -782,6 +897,7 @@ fun YMusicRootApp(
                                 if (streamMode != ActiveStreamMode.MUSIC) {
                                     service?.stopOfflinePlayback()
                                     streamMode = ActiveStreamMode.MUSIC
+                                    isDesktopUserAgent = true
                                     internalWebView?.settings?.userAgentString = AdBlockEngine.DESKTOP_USER_AGENT
                                     internalWebView?.loadUrl(ActiveStreamMode.MUSIC.url)
                                 }
@@ -822,6 +938,7 @@ fun YMusicRootApp(
                                 if (streamMode != ActiveStreamMode.VIDEOS) {
                                     service?.stopOfflinePlayback()
                                     streamMode = ActiveStreamMode.VIDEOS
+                                    isDesktopUserAgent = false
                                     internalWebView?.settings?.userAgentString = AdBlockEngine.MOBILE_USER_AGENT
                                     internalWebView?.loadUrl(ActiveStreamMode.VIDEOS.url)
                                 }
@@ -862,6 +979,7 @@ fun YMusicRootApp(
                                 if (streamMode != ActiveStreamMode.LIVE) {
                                     service?.stopOfflinePlayback()
                                     streamMode = ActiveStreamMode.LIVE
+                                    isDesktopUserAgent = false
                                     internalWebView?.settings?.userAgentString = AdBlockEngine.MOBILE_USER_AGENT
                                     internalWebView?.loadUrl(ActiveStreamMode.LIVE.url)
                                 }
@@ -1382,13 +1500,17 @@ fun YMusicRootApp(
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
 
+                                    isFocusable = true
+                                    isFocusableInTouchMode = true
+
                                     settings.apply {
                                         javaScriptEnabled = true
                                         domStorageEnabled = true
+                                        @Suppress("DEPRECATION")
                                         databaseEnabled = true
                                         mediaPlaybackRequiresUserGesture = false
                                         javaScriptCanOpenWindowsAutomatically = true
-                                        userAgentString = if (streamMode == ActiveStreamMode.MUSIC) {
+                                        userAgentString = if (isDesktopUserAgent) {
                                             AdBlockEngine.DESKTOP_USER_AGENT
                                         } else {
                                             AdBlockEngine.MOBILE_USER_AGENT
@@ -1435,7 +1557,17 @@ fun YMusicRootApp(
 
                                         override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                                             try {
-                                                (view?.parent as? ViewGroup)?.removeView(view)
+                                                if (view == null) {
+                                                    callback?.onCustomViewHidden()
+                                                    return
+                                                }
+                                                if (customVideoView != null) {
+                                                    val oldCb = customViewCallback
+                                                    customViewCallback = null
+                                                    customVideoView = null
+                                                    try { oldCb?.onCustomViewHidden() } catch (_: Exception) {}
+                                                }
+                                                (view.parent as? ViewGroup)?.removeView(view)
                                                 customVideoView = view
                                                 customViewCallback = callback
                                             } catch (e: Exception) {
@@ -1445,9 +1577,7 @@ fun YMusicRootApp(
 
                                         override fun onHideCustomView() {
                                             try {
-                                                customViewCallback?.onCustomViewHidden()
-                                                customVideoView = null
-                                                customViewCallback = null
+                                                exitWebFullscreen()
                                             } catch (e: Exception) {
                                                 e.printStackTrace()
                                             }
@@ -1477,7 +1607,8 @@ fun YMusicRootApp(
                                                     webViewRecreateKey++
                                                 }
                                             }
-                                        }
+                                        },
+                                        userAgentProvider = { settings.userAgentString }
                                     )
 
                                     val bridge = JsMediaBridge(
@@ -1538,32 +1669,6 @@ fun YMusicRootApp(
                     // Shown in persistent Box above
                 }
             }
-        }
-    }
-
-    // Fullscreen Custom Video Overlay
-    if (customVideoView != null) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-                .zIndex(99999f)
-        ) {
-            AndroidView(
-                factory = { ctx ->
-                    FrameLayout(ctx).apply {
-                        (customVideoView?.parent as? ViewGroup)?.removeView(customVideoView)
-                        addView(
-                            customVideoView,
-                            ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                        )
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
         }
     }
 
@@ -1649,15 +1754,8 @@ fun YMusicRootApp(
                     formatOption = option,
                     isVideo = option.isVideo
                 ) { success ->
-                    if (success) {
-                        Toast.makeText(
-                            context,
-                            if (option.isVideo) "Saved video \"$titleToDownload\" (${option.qualityBadge}) with audio to Gallery & Storage!"
-                            else "Saved song \"$titleToDownload\" (${option.qualityBadge}) to Music Library & Storage!",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    } else {
-                        Toast.makeText(context, "Download failed - please play the track to ensure stream is active.", Toast.LENGTH_SHORT).show()
+                    if (!success) {
+                        Toast.makeText(context, "Download failed - please play the track briefly and retry.", Toast.LENGTH_SHORT).show()
                     }
                 }
             }

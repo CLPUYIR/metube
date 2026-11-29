@@ -71,6 +71,9 @@ interface DownloadDao {
     @Query("DELETE FROM downloads")
     suspend fun deleteAllDownloads()
 
-    @Query("SELECT SUM(fileSizeBytes) FROM downloads")
+    @Query("UPDATE downloads SET status = 'FAILED', progressPercent = 0 WHERE status = 'DOWNLOADING' OR status = 'PENDING'")
+    suspend fun markStaleDownloadsFailed()
+
+    @Query("SELECT SUM(fileSizeBytes) FROM downloads WHERE status = 'COMPLETED'")
     fun getTotalStorageUsed(): Flow<Long?>
 }

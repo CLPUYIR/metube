@@ -18,8 +18,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -73,6 +76,9 @@ class OfflineDownloadService : Service() {
 
         private val _currentDownload = MutableStateFlow<DownloadTaskStatus?>(null)
         val currentDownload: StateFlow<DownloadTaskStatus?> = _currentDownload.asStateFlow()
+
+        private val _downloadEvents = MutableSharedFlow<DownloadTaskStatus>(extraBufferCapacity = 16)
+        val downloadEvents: SharedFlow<DownloadTaskStatus> = _downloadEvents.asSharedFlow()
 
         fun startDownload(
             context: Context,
@@ -183,9 +189,25 @@ class OfflineDownloadService : Service() {
 
             downloadQueue.offer(request)
             processQueueIfNeeded()
+        } else if (downloadQueue.isEmpty() && !isWorkerRunning) {
+            stopForegroundCompat()
+            stopSelf()
         }
 
         return START_NOT_STICKY
+    }
+
+    private fun stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("OfflineDownloadService", "stopForeground note: ${e.message}")
+        }
     }
 
     private fun processQueueIfNeeded() {
@@ -197,21 +219,32 @@ class OfflineDownloadService : Service() {
 
             try {
                 while (true) {
-                    val nextRequest = downloadQueue.poll() ?: break
+                    val nextRequest = queueMutex.withLock {
+                        val polled = downloadQueue.poll()
+                        if (polled == null) {
+                            isWorkerRunning = false
+                        }
+                        polled
+                    } ?: break
+
                     executeDownload(nextRequest)
                 }
             } finally {
-                queueMutex.withLock {
-                    isWorkerRunning = false
-                }
-                if (downloadQueue.isEmpty()) {
-                    releaseWakeLock()
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                        stopForeground(STOP_FOREGROUND_DETACH)
+                val shouldStop = queueMutex.withLock {
+                    if (downloadQueue.isEmpty()) {
+                        isWorkerRunning = false
+                        true
                     } else {
-                        stopForeground(false)
+                        false
                     }
+                }
+                if (shouldStop) {
+                    _currentDownload.value = null
+                    releaseWakeLock()
+                    stopForegroundCompat()
                     stopSelf()
+                } else {
+                    processQueueIfNeeded()
                 }
             }
         }
@@ -225,11 +258,11 @@ class OfflineDownloadService : Service() {
             title = req.title,
             artist = req.artist,
             formatOption = req.formatOption,
-            progress = 10
+            progress = 5
         )
-        updateNotification(req.title, req.formatOption.qualityBadge, 10)
+        updateNotification(req.title, req.formatOption.qualityBadge, 5)
 
-        var lastReported = 10
+        var lastReported = 5
         val result = downloadManager.downloadTrack(
             title = req.title,
             artist = req.artist,
@@ -249,19 +282,37 @@ class OfflineDownloadService : Service() {
         )
 
         if (result.isSuccess) {
-            android.util.Log.i(tag, "Download SUCCESS for '${req.title}'")
-            _currentDownload.value = _currentDownload.value?.copy(progress = 100, isCompleted = true)
-            showCompletedNotification(req.title, req.formatOption.qualityBadge, req.isVideo)
+            val savedTitle = result.getOrNull()?.title ?: req.title
+            android.util.Log.i(tag, "Download SUCCESS for '$savedTitle'")
+            val doneStatus = DownloadTaskStatus(
+                title = savedTitle,
+                artist = req.artist,
+                formatOption = req.formatOption,
+                progress = 100,
+                isCompleted = true
+            )
+            _currentDownload.value = doneStatus
+            _downloadEvents.tryEmit(doneStatus)
+            showCompletedNotification(savedTitle, req.formatOption.qualityBadge, req.isVideo)
         } else {
             val err = result.exceptionOrNull()?.message ?: "Download failed"
             android.util.Log.e(tag, "Download FAILED for '${req.title}': $err")
-            _currentDownload.value = _currentDownload.value?.copy(isFailed = true, errorMessage = err)
+            val failStatus = DownloadTaskStatus(
+                title = req.title,
+                artist = req.artist,
+                formatOption = req.formatOption,
+                progress = 0,
+                isFailed = true,
+                errorMessage = err
+            )
+            _currentDownload.value = failStatus
+            _downloadEvents.tryEmit(failStatus)
             showFailedNotification(req.title, err)
         }
 
-        // Small delay to let UI observe completion
-        kotlinx.coroutines.delay(1200)
-        _currentDownload.value = null
+        if (downloadQueue.isEmpty()) {
+            kotlinx.coroutines.delay(500)
+        }
     }
 
     private fun acquireWakeLock() {

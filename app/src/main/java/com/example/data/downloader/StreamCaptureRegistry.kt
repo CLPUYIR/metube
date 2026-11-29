@@ -15,6 +15,7 @@ data class CapturedStream(
     val isOpus: Boolean,
     val isVp9: Boolean,
     val videoId: String = "",
+    val userAgent: String = "",
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -40,11 +41,15 @@ object StreamCaptureRegistry {
 
     fun setActiveVideo(videoId: String, title: String = "") {
         if (videoId.isNotBlank()) {
+            val changed: Boolean
             synchronized(lock) {
+                changed = activeVideoId != videoId
                 activeVideoId = videoId
                 if (title.isNotBlank()) activeTitle = title
             }
-            Log.d(TAG, "Active video set: '$videoId' (title='$title')")
+            if (changed) {
+                Log.d(TAG, "Active video set: '$videoId' (title='$title')")
+            }
         }
     }
 
@@ -77,30 +82,40 @@ object StreamCaptureRegistry {
             }
             return builder.build().toString()
         } catch (_: Exception) {
-            return rawUrl.replace(Regex("&range=[0-9]+-[0-9]+"), "")
+            return rawUrl
+                .replace(Regex("[?&]range=[^&]+"), "")
+                .replace(Regex("[?&]sq=[^&]+"), "")
+                .replace(Regex("[?&]rn=[^&]+"), "")
+                .replace(Regex("[?&]rbuf=[^&]+"), "")
         }
     }
 
-    fun registerStream(rawUrl: String, videoIdOverride: String? = null) {
+    fun registerStream(rawUrl: String, videoIdOverride: String? = null, userAgent: String = "") {
         try {
             if (!rawUrl.contains("googlevideo.com/videoplayback")) return
             val uri = Uri.parse(rawUrl)
+
+            // Ignore ad/tracking playback streams
+            val source = uri.getQueryParameter("source")?.lowercase() ?: ""
+            if (source.contains("yt_ad") || uri.getQueryParameter("adformat") != null) {
+                return
+            }
+
             val itag = uri.getQueryParameter("itag")?.toIntOrNull() ?: 0
+            if (itag == 0) return
             val mime = uri.getQueryParameter("mime")?.lowercase() ?: ""
 
             // Determine actual YouTube video ID
-            val videoId = if (!videoIdOverride.isNullOrBlank()) {
-                videoIdOverride
-            } else if (activeVideoId.isNotBlank()) {
-                activeVideoId
-            } else {
-                ""
+            val videoId = when {
+                !videoIdOverride.isNullOrBlank() -> videoIdOverride
+                activeVideoId.isNotBlank() -> activeVideoId
+                else -> ""
             }
 
             val cleanUrl = sanitizeStreamUrl(rawUrl)
 
             val isMuxed = itag == 18 || itag == 22
-            val isAac = itag in listOf(140, 139) || mime.contains("mp4a")
+            val isAac = itag in listOf(139, 140, 141) || mime.contains("mp4a")
             val isOpus = itag in listOf(249, 250, 251) || mime.contains("opus")
             val isAvc = itag in listOf(18, 22, 133, 134, 135, 136, 137) || mime.contains("avc")
             val isVp9 = itag in listOf(242, 243, 244, 247, 248, 271, 313) || mime.contains("vp9")
@@ -119,95 +134,97 @@ object StreamCaptureRegistry {
                 isAvc = isAvc,
                 isOpus = isOpus,
                 isVp9 = isVp9,
-                videoId = videoId
+                videoId = videoId,
+                userAgent = userAgent
             )
 
+            var isNewItag = false
             synchronized(lock) {
+                recentStreams.removeAll { it.itag == itag && it.videoId == videoId }
                 recentStreams.add(0, entry)
-                if (recentStreams.size > 30) {
+                if (recentStreams.size > 40) {
                     recentStreams.removeAt(recentStreams.size - 1)
                 }
 
                 if (videoId.isNotEmpty()) {
                     val list = streamsByVideoId.getOrPut(videoId) { mutableListOf() }
+                    isNewItag = list.none { it.itag == itag }
                     list.removeAll { it.itag == itag }
                     list.add(0, entry)
-                    if (list.size > 20) {
+                    if (list.size > 25) {
                         list.removeAt(list.size - 1)
+                    }
+                    // Keep map bounded
+                    if (streamsByVideoId.size > 30) {
+                        val oldestKey = streamsByVideoId.keys.firstOrNull { it != activeVideoId && it != videoId }
+                        if (oldestKey != null) streamsByVideoId.remove(oldestKey)
                     }
                 }
             }
 
-            Log.i(TAG, "Captured stream: itag=$itag, audio=$isAudio (aac=$isAac, opus=$isOpus), video=$isVideo (avc=$isAvc, vp9=$isVp9), muxed=$isMuxed, videoId='$videoId'")
+            if (isNewItag) {
+                Log.i(TAG, "Captured stream: itag=$itag, audio=$isAudio (aac=$isAac, opus=$isOpus), video=$isVideo (avc=$isAvc, vp9=$isVp9), muxed=$isMuxed, videoId='$videoId'")
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Error registering stream: ${e.message}")
         }
     }
 
-    fun getBestAudioStream(videoId: String? = null): String? {
+    private fun candidatesFor(videoId: String?): List<CapturedStream>? {
+        return if (!videoId.isNullOrBlank()) {
+            // Strictly scope to the requested videoId so streams from other songs never leak!
+            streamsByVideoId[videoId]?.toList()
+        } else {
+            recentStreams.toList()
+        }
+    }
+
+    fun getBestAudioStreamEntry(videoId: String? = null): CapturedStream? {
         synchronized(lock) {
-            if (!videoId.isNullOrEmpty()) {
-                val list = streamsByVideoId[videoId]
-                val aac = list?.firstOrNull { it.isAac }?.url
-                if (aac != null) return aac
+            val list = candidatesFor(videoId) ?: return null
+            return list.firstOrNull { it.isAac && !it.isVideo }
+                ?: list.firstOrNull { it.isOpus && !it.isVideo }
+                ?: list.firstOrNull { it.isAudio && !it.isVideo }
+        }
+    }
 
-                val opus = list?.firstOrNull { it.isOpus }?.url
-                if (opus != null) return opus
+    fun getBestAudioStream(videoId: String? = null): String? {
+        return getBestAudioStreamEntry(videoId)?.url
+    }
 
-                val anyAudio = list?.firstOrNull { it.isAudio && !it.isVideo }?.url
-                if (anyAudio != null) return anyAudio
-            }
-
-            val recentAac = recentStreams.firstOrNull { it.isAac }?.url
-            if (recentAac != null) return recentAac
-
-            val recentOpus = recentStreams.firstOrNull { it.isOpus }?.url
-            if (recentOpus != null) return recentOpus
-
-            return recentStreams.firstOrNull { it.isAudio && !it.isVideo }?.url
+    fun getAacAudioStreamEntry(videoId: String? = null): CapturedStream? {
+        synchronized(lock) {
+            val list = candidatesFor(videoId) ?: return null
+            return list.firstOrNull { it.isAac && !it.isVideo }
         }
     }
 
     fun getAacAudioStream(videoId: String? = null): String? {
+        return getAacAudioStreamEntry(videoId)?.url
+    }
+
+    fun getOpusAudioStreamEntry(videoId: String? = null): CapturedStream? {
         synchronized(lock) {
-            if (!videoId.isNullOrEmpty()) {
-                val list = streamsByVideoId[videoId]
-                val aac = list?.firstOrNull { it.isAac }?.url
-                if (aac != null) return aac
-            }
-            return recentStreams.firstOrNull { it.isAac }?.url
+            val list = candidatesFor(videoId) ?: return null
+            return list.firstOrNull { it.isOpus && !it.isVideo }
         }
     }
 
     fun getBest360pVideoStream(videoId: String? = null): CapturedStream? {
         synchronized(lock) {
-            if (!videoId.isNullOrEmpty()) {
-                val list = streamsByVideoId[videoId]
-                val muxed18 = list?.firstOrNull { it.itag == 18 }
-                if (muxed18 != null) return muxed18
-                val avc360 = list?.firstOrNull { it.itag == 134 }
-                if (avc360 != null) return avc360
-            }
-            val recentMuxed = recentStreams.firstOrNull { it.itag == 18 }
-            if (recentMuxed != null) return recentMuxed
-            return recentStreams.firstOrNull { it.itag == 134 }
+            val list = candidatesFor(videoId) ?: return null
+            return list.firstOrNull { it.itag == 18 }
+                ?: list.firstOrNull { it.itag == 134 }
+                ?: list.firstOrNull { it.itag == 243 }
         }
     }
 
     fun getBestHdVideoStream(videoId: String? = null): CapturedStream? {
         synchronized(lock) {
-            if (!videoId.isNullOrEmpty()) {
-                val list = streamsByVideoId[videoId]
-                val muxed22 = list?.firstOrNull { it.itag == 22 }
-                if (muxed22 != null) return muxed22
-                val avc720 = list?.firstOrNull { it.itag == 136 || it.itag == 137 }
-                if (avc720 != null) return avc720
-                val vp9720 = list?.firstOrNull { it.itag == 247 || it.itag == 248 }
-                if (vp9720 != null) return vp9720
-            }
-            val recentMuxed22 = recentStreams.firstOrNull { it.itag == 22 }
-            if (recentMuxed22 != null) return recentMuxed22
-            return recentStreams.firstOrNull { it.itag == 136 || it.itag == 137 || it.itag == 247 }
+            val list = candidatesFor(videoId) ?: return null
+            return list.firstOrNull { it.itag == 22 }
+                ?: list.firstOrNull { it.itag == 136 || it.itag == 137 }
+                ?: list.firstOrNull { it.itag == 247 || it.itag == 248 }
         }
     }
 
@@ -215,29 +232,20 @@ object StreamCaptureRegistry {
 
     fun getAnyVideoStream(videoId: String? = null): CapturedStream? {
         synchronized(lock) {
-            // 1. Check for HD (1080p, 720p)
-            val hd = getBestHdVideoStream(videoId)
-            if (hd != null) return hd
-
-            // 2. Check for 360p (itag 18, 134)
-            val sd = getBest360pVideoStream(videoId)
-            if (sd != null) return sd
-
-            // 3. Check for 480p or any video stream in matching videoId
-            if (!videoId.isNullOrEmpty()) {
-                val list = streamsByVideoId[videoId]
-                val anyVid = list?.firstOrNull { it.isVideo }
-                if (anyVid != null) return anyVid
-            }
-
-            // 4. Check for any video stream in recentStreams
-            return recentStreams.firstOrNull { it.isVideo }
+            val list = candidatesFor(videoId) ?: return null
+            return list.firstOrNull { it.itag == 22 }
+                ?: list.firstOrNull { it.itag == 136 || it.itag == 137 }
+                ?: list.firstOrNull { it.itag == 18 }
+                ?: list.firstOrNull { it.itag == 135 || it.itag == 134 }
+                ?: list.firstOrNull { it.isVideo && !it.isAudio }
+                ?: list.firstOrNull { it.isVideo }
         }
     }
 
     fun getBestMuxedVideoStream(videoId: String? = null): String? {
-        return getBest360pVideoStream(videoId)?.let { if (it.isMuxed) it.url else null }
-            ?: getBestHdVideoStream(videoId)?.let { if (it.isMuxed) it.url else null }
-            ?: getAnyVideoStream(videoId)?.let { if (it.isMuxed) it.url else null }
+        synchronized(lock) {
+            val list = candidatesFor(videoId) ?: return null
+            return (list.firstOrNull { it.itag == 22 } ?: list.firstOrNull { it.itag == 18 } ?: list.firstOrNull { it.isMuxed })?.url
+        }
     }
 }

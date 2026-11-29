@@ -217,13 +217,19 @@ class JsMediaBridge(
                             if (typeof moviePlayer.getPlayerResponse === 'function') {
                                 try {
                                     const pResp = moviePlayer.getPlayerResponse();
-                                    if (pResp && pResp.streamingData) {
+                                    const respVid = (pResp && pResp.videoDetails && pResp.videoDetails.videoId) || videoId;
+                                    if (respVid && window._ymusicLastPlayerRespVid !== respVid && pResp && pResp.streamingData) {
+                                        window._ymusicLastPlayerRespVid = respVid;
                                         const sd = pResp.streamingData;
                                         const fmts = (sd.formats || []).concat(sd.adaptiveFormats || []);
                                         for (let i = 0; i < fmts.length; i++) {
                                             const f = fmts[i];
-                                            if (f && f.url && window.AndroidMediaBridge && typeof window.AndroidMediaBridge.onStreamUrlDiscovered === 'function') {
-                                                window.AndroidMediaBridge.onStreamUrlDiscovered(f.url);
+                                            if (f && f.url && window.AndroidMediaBridge) {
+                                                if (typeof window.AndroidMediaBridge.onStreamUrlDiscoveredWithVideo === 'function') {
+                                                    window.AndroidMediaBridge.onStreamUrlDiscoveredWithVideo(f.url, respVid);
+                                                } else if (typeof window.AndroidMediaBridge.onStreamUrlDiscovered === 'function') {
+                                                    window.AndroidMediaBridge.onStreamUrlDiscovered(f.url);
+                                                }
                                             }
                                         }
                                     }
@@ -670,6 +676,60 @@ class JsMediaBridge(
                 })();
             """.trimIndent()
             webView?.evaluateJavascript(script, null)
+        }
+
+        fun enterVideoFullscreen(webView: WebView?) {
+            val script = """
+                (function() {
+                    if (document.fullscreenElement || document.webkitFullscreenElement) return;
+                    const fsBtn = document.querySelector('.ytp-fullscreen-button, button[aria-label*="Full screen"], button[aria-label*="Fullscreen"], .fullscreen-icon');
+                    if (fsBtn && typeof fsBtn.click === 'function') {
+                        fsBtn.click();
+                        return;
+                    }
+                    const target = document.querySelector('#movie_player, .html5-video-player, video');
+                    if (target) {
+                        if (typeof target.requestFullscreen === 'function') {
+                            target.requestFullscreen().catch(function(){});
+                        } else if (typeof target.webkitRequestFullscreen === 'function') {
+                            target.webkitRequestFullscreen();
+                        } else if (typeof target.webkitEnterFullscreen === 'function') {
+                            target.webkitEnterFullscreen();
+                        }
+                    }
+                })();
+            """.trimIndent()
+            webView?.evaluateJavascript(script, null)
+        }
+
+        fun exitVideoFullscreen(webView: WebView?) {
+            val script = """
+                (function() {
+                    if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+                        document.exitFullscreen().catch(function(){});
+                    } else if (document.webkitFullscreenElement && typeof document.webkitExitFullscreen === 'function') {
+                        document.webkitExitFullscreen();
+                    }
+                })();
+            """.trimIndent()
+            webView?.evaluateJavascript(script, null)
+        }
+
+        fun queryVideoIsPortrait(webView: WebView?, onResult: (Boolean) -> Unit) {
+            val script = """
+                (function() {
+                    const v = document.querySelector('video');
+                    if (!v || !v.videoWidth || !v.videoHeight) return false;
+                    return v.videoHeight > v.videoWidth;
+                })();
+            """.trimIndent()
+            if (webView == null) {
+                onResult(false)
+                return
+            }
+            webView.evaluateJavascript(script) { res ->
+                onResult(res?.trim() == "true")
+            }
         }
     }
 }

@@ -1,19 +1,24 @@
 package com.example.ui.components
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.FrameLayout
+import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,11 +30,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Forward10
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
@@ -45,16 +54,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,19 +73,27 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.data.local.entities.DownloadEntity
 import kotlinx.coroutines.delay
 import java.io.File
 
 /**
- * High-performance, in-app video player dialog for watching downloaded offline videos
- * with synchronized audio, playback scrubbing, and direct external gallery export.
+ * High-performance, immersive fullscreen in-app video player dialog for watching
+ * downloaded offline videos with synchronized audio, landscape rotation toggle,
+ * aspect-ratio resize modes, playback scrubbing, and external gallery export.
  */
+@OptIn(UnstableApi::class)
 @Composable
 fun OfflineVideoPlayerDialog(
     download: DownloadEntity,
@@ -83,8 +101,8 @@ fun OfflineVideoPlayerDialog(
     onPauseBackgroundAudio: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val activity = context as? Activity
 
-    // Locate the physical video file
     val videoFile = remember(download.localFilePath) {
         val direct = File(download.localFilePath)
         if (direct.exists() && direct.canRead()) {
@@ -98,17 +116,29 @@ fun OfflineVideoPlayerDialog(
     }
 
     var isPlaying by remember { mutableStateOf(true) }
+    var isEnded by remember { mutableStateOf(false) }
     var currentPositionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(1L) }
     var isBuffering by remember { mutableStateOf(true) }
     var playbackError by remember { mutableStateOf<String?>(null) }
     var isControlsVisible by remember { mutableStateOf(true) }
+    var isLandscapeFullscreen by remember { mutableStateOf(false) }
+    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
 
-    // Initialize dedicated ExoPlayer instance for video rendering
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
             playWhenReady = true
         }
+    }
+
+    // Apply/restore orientation when user toggles landscape fullscreen
+    DisposableEffect(isLandscapeFullscreen) {
+        if (isLandscapeFullscreen) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        onDispose { }
     }
 
     DisposableEffect(exoPlayer) {
@@ -117,13 +147,18 @@ fun OfflineVideoPlayerDialog(
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 isBuffering = playbackState == Player.STATE_BUFFERING
-                if (playbackState == Player.STATE_READY) {
+                isEnded = playbackState == Player.STATE_ENDED
+                if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
                     durationMs = exoPlayer.duration.coerceAtLeast(1L)
+                }
+                if (playbackState == Player.STATE_ENDED) {
+                    isControlsVisible = true
                 }
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+                if (playing) isEnded = false
             }
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -141,6 +176,7 @@ fun OfflineVideoPlayerDialog(
         }
 
         onDispose {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             exoPlayer.removeListener(listener)
             exoPlayer.stop()
             exoPlayer.release()
@@ -148,17 +184,18 @@ fun OfflineVideoPlayerDialog(
     }
 
     // Progress tracking ticker
-    LaunchedEffect(isPlaying) {
-        while (isPlaying) {
-            currentPositionMs = exoPlayer.currentPosition
-            durationMs = exoPlayer.duration.coerceAtLeast(1L)
+    LaunchedEffect(exoPlayer) {
+        while (true) {
+            currentPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = exoPlayer.duration
+            if (dur > 0L) durationMs = dur
             delay(250)
         }
     }
 
-    // Auto-hide controls after 4 seconds of inactivity
-    LaunchedEffect(isControlsVisible, isPlaying) {
-        if (isControlsVisible && isPlaying) {
+    // Auto-hide controls after 4 seconds of active playback
+    LaunchedEffect(isControlsVisible, isPlaying, isEnded) {
+        if (isControlsVisible && isPlaying && !isEnded) {
             delay(4000)
             isControlsVisible = false
         }
@@ -168,15 +205,44 @@ fun OfflineVideoPlayerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
             dismissOnBackPress = true,
             dismissOnClickOutside = false
         )
     ) {
+        // Configure Dialog window for true edge-to-edge immersive fullscreen
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        DisposableEffect(dialogWindow) {
+            if (dialogWindow != null) {
+                WindowCompat.setDecorFitsSystemWindows(dialogWindow, false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    dialogWindow.attributes = dialogWindow.attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
+                val controller = WindowCompat.getInsetsController(dialogWindow, dialogWindow.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
+            onDispose {
+                if (dialogWindow != null) {
+                    val controller = WindowCompat.getInsetsController(dialogWindow, dialogWindow.decorView)
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+        }
+
+        val tapInteraction = remember { MutableInteractionSource() }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
-                .clickable { isControlsVisible = !isControlsVisible }
+                .clickable(
+                    interactionSource = tapInteraction,
+                    indication = null
+                ) { isControlsVisible = !isControlsVisible }
                 .testTag("offline_video_player_dialog")
         ) {
             // Video Surface
@@ -185,12 +251,19 @@ fun OfflineVideoPlayerDialog(
                     factory = { ctx ->
                         PlayerView(ctx).apply {
                             player = exoPlayer
-                            useController = false // We render custom Material 3 UI controls
+                            useController = false
+                            this.resizeMode = resizeMode
+                            keepScreenOn = true
                             layoutParams = FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
                             setBackgroundColor(android.graphics.Color.BLACK)
+                        }
+                    },
+                    update = { playerView ->
+                        if (playerView.resizeMode != resizeMode) {
+                            playerView.resizeMode = resizeMode
                         }
                     },
                     modifier = Modifier
@@ -227,12 +300,14 @@ fun OfflineVideoPlayerDialog(
                     )
                     Spacer(modifier = Modifier.height(20.dp))
                     Button(
-                        onClick = {
-                            openInExternalApp(context, videoFile)
-                        },
+                        onClick = { openInExternalApp(context, videoFile) },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1976D2))
                     ) {
-                        Icon(imageVector = Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Open in Phone Gallery")
                     }
@@ -255,10 +330,14 @@ fun OfflineVideoPlayerDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
                         .align(Alignment.TopCenter)
-                        .background(Color.Black.copy(alpha = 0.55f)),
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
+                            )
+                        )
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
@@ -292,13 +371,31 @@ fun OfflineVideoPlayerDialog(
                         )
                     }
 
+                    // Aspect Ratio / Resize Mode Toggle (Fit -> Zoom -> Fill)
+                    IconButton(
+                        onClick = {
+                            resizeMode = when (resizeMode) {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            }
+                        },
+                        modifier = Modifier.testTag("video_player_resize_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AspectRatio,
+                            contentDescription = "Toggle Aspect Ratio",
+                            tint = Color.White
+                        )
+                    }
+
                     // Open in External Gallery / Player
                     IconButton(
                         onClick = { openInExternalApp(context, videoFile) },
                         modifier = Modifier.testTag("video_player_open_external_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.OpenInNew,
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = "Open in Gallery",
                             tint = Color.White
                         )
@@ -313,7 +410,6 @@ fun OfflineVideoPlayerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(28.dp)
                 ) {
-                    // Rewind 10s
                     IconButton(
                         onClick = {
                             val newPos = (exoPlayer.currentPosition - 10000).coerceAtLeast(0)
@@ -329,14 +425,16 @@ fun OfflineVideoPlayerDialog(
                         )
                     }
 
-                    // Play / Pause FAB
                     Surface(
                         shape = CircleShape,
                         color = Color(0xFFE50914),
                         modifier = Modifier
                             .size(64.dp)
                             .clickable {
-                                if (isPlaying) {
+                                if (isEnded) {
+                                    exoPlayer.seekTo(0)
+                                    exoPlayer.play()
+                                } else if (isPlaying) {
                                     exoPlayer.pause()
                                 } else {
                                     exoPlayer.play()
@@ -346,7 +444,11 @@ fun OfflineVideoPlayerDialog(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                imageVector = when {
+                                    isEnded -> Icons.Default.Replay
+                                    isPlaying -> Icons.Default.Pause
+                                    else -> Icons.Default.PlayArrow
+                                },
                                 contentDescription = if (isPlaying) "Pause" else "Play",
                                 tint = Color.White,
                                 modifier = Modifier.size(36.dp)
@@ -354,7 +456,6 @@ fun OfflineVideoPlayerDialog(
                         }
                     }
 
-                    // Fast Forward 10s
                     IconButton(
                         onClick = {
                             val newPos = (exoPlayer.currentPosition + 10000).coerceAtMost(durationMs)
@@ -371,14 +472,18 @@ fun OfflineVideoPlayerDialog(
                     }
                 }
 
-                // Bottom Scrub Bar & Time Display
+                // Bottom Scrub Bar & Fullscreen Orientation Toggle
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
+                            )
+                        )
                         .navigationBarsPadding()
                         .padding(horizontal = 20.dp, vertical = 12.dp)
-                        .align(Alignment.BottomCenter)
-                        .background(Color.Black.copy(alpha = 0.55f))
                 ) {
                     val progressFraction = if (durationMs > 0) {
                         (currentPositionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -396,25 +501,36 @@ fun OfflineVideoPlayerDialog(
                             activeTrackColor = Color(0xFFE50914),
                             inactiveTrackColor = Color.White.copy(alpha = 0.3f)
                         ),
-                        modifier = Modifier.fillMaxWidth().testTag("video_player_scrubber")
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("video_player_scrubber")
                     )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = formatMs(currentPositionMs),
+                            text = "${formatMs(currentPositionMs)} / ${formatMs(durationMs)}",
                             color = Color.LightGray,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium
                         )
-                        Text(
-                            text = formatMs(durationMs),
-                            color = Color.LightGray,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+
+                        IconButton(
+                            onClick = { isLandscapeFullscreen = !isLandscapeFullscreen },
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("video_player_fullscreen_toggle")
+                        ) {
+                            Icon(
+                                imageVector = if (isLandscapeFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                                contentDescription = if (isLandscapeFullscreen) "Exit Landscape Fullscreen" else "Landscape Fullscreen",
+                                tint = Color.White,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
                     }
                 }
             }

@@ -22,7 +22,8 @@ import com.example.data.downloader.StreamUrlResolver
 class YMusicWebViewClient(
     private val context: Context,
     private val onAdBlocked: (count: Int) -> Unit = {},
-    private val onRendererCrashed: () -> Unit = {}
+    private val onRendererCrashed: () -> Unit = {},
+    private val userAgentProvider: () -> String = { "" }
 ) : WebViewClient() {
 
     private val blockedCount = AtomicInteger(0)
@@ -71,7 +72,8 @@ class YMusicWebViewClient(
             val path = uri.path?.lowercase() ?: ""
             if (host.contains("googlevideo.com") && path.contains("/videoplayback")) {
                 val docId = uri.getQueryParameter("docid")
-                StreamCaptureRegistry.registerStream(uri.toString(), docId)
+                val ua = request.requestHeaders?.get("User-Agent") ?: userAgentProvider()
+                StreamCaptureRegistry.registerStream(uri.toString(), docId, ua)
             }
         } catch (e: Exception) {
             e.printStackTrace()

@@ -21,11 +21,11 @@ object AndroidMediaMuxer {
     private const val TAG = "AndroidMediaMuxer"
 
     fun mux(videoFile: File, audioFile: File, outputFile: File): Boolean {
-        if (!videoFile.exists() || videoFile.length() < 100 * 1024L) {
+        if (!videoFile.exists() || videoFile.length() < 4 * 1024L) {
             Log.e(TAG, "Video file missing or too small (${videoFile.length()} bytes)")
             return false
         }
-        if (!audioFile.exists() || audioFile.length() < 50 * 1024L) {
+        if (!audioFile.exists() || audioFile.length() < 4 * 1024L) {
             Log.e(TAG, "Audio file missing or too small (${audioFile.length()} bytes)")
             return false
         }
@@ -84,17 +84,28 @@ object AndroidMediaMuxer {
 
             Log.i(TAG, "Muxing formats: video=$videoMime, audio=$audioMime")
 
-            if (outputFile.exists()) {
-                outputFile.delete()
+            val isWebmPair = (videoMime.contains("vp9") || videoMime.contains("vp8")) &&
+                (audioMime.contains("opus") || audioMime.contains("vorbis"))
+            val isMp4Pair = (videoMime.contains("avc") || videoMime.contains("hevc") || videoMime.contains("mp4v")) &&
+                (audioMime.contains("mp4a") || audioMime.contains("aac"))
+
+            val outputFormat = when {
+                isWebmPair -> {
+                    Log.i(TAG, "Using MUXER_OUTPUT_WEBM format for VP8/VP9 + Opus/Vorbis tracks")
+                    MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+                }
+                isMp4Pair -> {
+                    Log.i(TAG, "Using MUXER_OUTPUT_MPEG_4 format for AVC/HEVC + AAC tracks")
+                    MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+                }
+                else -> {
+                    Log.e(TAG, "Incompatible codec pair for MediaMuxer: video=$videoMime, audio=$audioMime")
+                    return false
+                }
             }
 
-            // Determine output container format
-            val outputFormat = if (audioMime.contains("opus") || videoMime.contains("vp9")) {
-                Log.i(TAG, "Using MUXER_OUTPUT_WEBM format for VP9/Opus tracks")
-                MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
-            } else {
-                Log.i(TAG, "Using MUXER_OUTPUT_MPEG_4 format for AVC/AAC tracks")
-                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+            if (outputFile.exists()) {
+                outputFile.delete()
             }
 
             muxer = MediaMuxer(outputFile.absolutePath, outputFormat)
@@ -102,9 +113,14 @@ object AndroidMediaMuxer {
             val muxerAudioTrack = muxer.addTrack(audioFormat)
             muxer.start()
 
-            // Allocate 2MB buffer for high-bitrate I-frames (4K/1080p/720p keyframes)
-            val maxBufferSize = 2 * 1024 * 1024
-            val buffer = ByteBuffer.allocate(maxBufferSize)
+            val videoMaxInput = if (videoFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                videoFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+            } else 0
+            val audioMaxInput = if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+            } else 0
+            val initialBufferSize = maxOf(2 * 1024 * 1024, videoMaxInput, audioMaxInput)
+            var buffer = ByteBuffer.allocate(initialBufferSize)
             val bufferInfo = MediaCodec.BufferInfo()
 
             videoExtractor.selectTrack(videoTrackIndex)
@@ -113,39 +129,52 @@ object AndroidMediaMuxer {
             var videoSamplesWritten = 0
             var audioSamplesWritten = 0
 
-            var hasMoreVideo = true
-            var hasMoreAudio = true
+            var hasMoreVideo = videoExtractor.sampleTime >= 0L
+            var hasMoreAudio = audioExtractor.sampleTime >= 0L
 
-            // Interleaved reading: write samples in order of presentation time to avoid buffer overflow
+            // Interleaved reading: write samples in chronological order of presentation time
             while (hasMoreVideo || hasMoreAudio) {
                 val videoTime = if (hasMoreVideo) videoExtractor.sampleTime else Long.MAX_VALUE
                 val audioTime = if (hasMoreAudio) audioExtractor.sampleTime else Long.MAX_VALUE
 
-                if (hasMoreVideo && (!hasMoreAudio || videoTime <= audioTime)) {
-                    val sampleSize = videoExtractor.readSampleData(buffer, 0)
-                    if (sampleSize < 0) {
-                        hasMoreVideo = false
+                if (hasMoreVideo && videoTime < 0L) {
+                    hasMoreVideo = false
+                    continue
+                }
+                if (hasMoreAudio && audioTime < 0L) {
+                    hasMoreAudio = false
+                    continue
+                }
+
+                val pickVideo = hasMoreVideo && (!hasMoreAudio || videoTime <= audioTime)
+                val activeExtractor = if (pickVideo) videoExtractor else audioExtractor
+                val targetTrack = if (pickVideo) muxerVideoTrack else muxerAudioTrack
+
+                val expectedSize = activeExtractor.sampleSize
+                if (expectedSize > buffer.capacity()) {
+                    buffer = ByteBuffer.allocate(expectedSize.toInt() + 65536)
+                }
+                buffer.clear()
+
+                val sampleSize = activeExtractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) {
+                    if (pickVideo) hasMoreVideo = false else hasMoreAudio = false
+                } else {
+                    bufferInfo.offset = 0
+                    bufferInfo.size = sampleSize
+                    bufferInfo.presentationTimeUs = activeExtractor.sampleTime.coerceAtLeast(0L)
+                    @Suppress("DEPRECATION")
+                    val rawFlags = activeExtractor.sampleFlags
+                    bufferInfo.flags = if ((rawFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
                     } else {
-                        bufferInfo.offset = 0
-                        bufferInfo.size = sampleSize
-                        bufferInfo.presentationTimeUs = videoExtractor.sampleTime.coerceAtLeast(0L)
-                        bufferInfo.flags = videoExtractor.sampleFlags
-                        muxer.writeSampleData(muxerVideoTrack, buffer, bufferInfo)
-                        videoSamplesWritten++
-                        videoExtractor.advance()
+                        0
                     }
-                } else if (hasMoreAudio) {
-                    val sampleSize = audioExtractor.readSampleData(buffer, 0)
-                    if (sampleSize < 0) {
-                        hasMoreAudio = false
-                    } else {
-                        bufferInfo.offset = 0
-                        bufferInfo.size = sampleSize
-                        bufferInfo.presentationTimeUs = audioExtractor.sampleTime.coerceAtLeast(0L)
-                        bufferInfo.flags = audioExtractor.sampleFlags
-                        muxer.writeSampleData(muxerAudioTrack, buffer, bufferInfo)
-                        audioSamplesWritten++
-                        audioExtractor.advance()
+                    muxer.writeSampleData(targetTrack, buffer, bufferInfo)
+                    if (pickVideo) videoSamplesWritten++ else audioSamplesWritten++
+                    val advanced = activeExtractor.advance()
+                    if (!advanced) {
+                        if (pickVideo) hasMoreVideo = false else hasMoreAudio = false
                     }
                 }
             }
@@ -158,7 +187,7 @@ object AndroidMediaMuxer {
 
             val outputSize = outputFile.length()
             Log.i(TAG, "Muxing complete! Output file created: ${outputFile.name} ($outputSize bytes)")
-            return outputSize > 100 * 1024L
+            return videoSamplesWritten > 0 && audioSamplesWritten > 0 && outputSize > 4 * 1024L
         } catch (e: Exception) {
             Log.e(TAG, "Error during media muxing: ${e.message}", e)
             if (outputFile.exists()) outputFile.delete()

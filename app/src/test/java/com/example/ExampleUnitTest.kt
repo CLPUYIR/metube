@@ -49,5 +49,16 @@ class ExampleUnitTest {
     assertTrue(fraction > 0.4f && fraction < 0.45f)
     assertTrue(track.isPlaying)
   }
+
+  @Test
+  fun testBalancedJsonExtractorHandlesSemicolonsInStrings() {
+    val html = """
+      <script>var ytInitialPlayerResponse = {"videoDetails":{"title":"Song }; Test","videoId":"abc123def45"},"streamingData":{"formats":[]}};</script>
+    """.trimIndent()
+    val extracted = StreamUrlResolver.extractJsonObjectAfter(html, "ytInitialPlayerResponse")
+    assertNotNull(extracted)
+    assertTrue(extracted!!.contains("\"title\":\"Song }; Test\""))
+    assertTrue(extracted.endsWith("}}"))
+  }
 }
 

@@ -25,11 +25,29 @@ class OfflineDownloadManager(private val context: Context) {
     private val downloadDao = db.downloadDao()
 
     private val downloadDir: File by lazy {
-        val dir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: File(context.filesDir, "ymusic_downloads")
+        val dir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+            ?: File(context.filesDir, "ymusic_downloads")
         if (!dir.exists()) {
             dir.mkdirs()
         }
         dir
+    }
+
+    /**
+     * Marks any stale "DOWNLOADING" rows left over from a killed process as "FAILED"
+     * and cleans up orphaned temporary files.
+     */
+    suspend fun cleanupStaleDownloads() = withContext(Dispatchers.IO) {
+        try {
+            downloadDao.markStaleDownloadsFailed()
+            downloadDir.listFiles()?.forEach { f ->
+                if (f.name.startsWith("temp_v_") || f.name.startsWith("temp_a_") || f.name.startsWith("temp_mux_")) {
+                    f.delete()
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("YMusicDownloader", "Stale cleanup note: ${e.message}")
+        }
     }
 
     suspend fun downloadTrack(
@@ -45,141 +63,216 @@ class OfflineDownloadManager(private val context: Context) {
     ): Result<DownloadEntity> = withContext(Dispatchers.IO) {
         val tag = "YMusicDownloader"
         android.util.Log.i(tag, "========== DOWNLOAD INITIATED ==========")
-        android.util.Log.i(tag, "Track Title: '$title'")
-        android.util.Log.i(tag, "Track Artist: '$artist'")
-        android.util.Log.i(tag, "Format Option: ${formatOption.name} (isVideo=$isVideo, format=${formatOption.format})")
+        android.util.Log.i(tag, "Track Title: '$title', Artist: '$artist', Option: ${formatOption.name}")
         android.util.Log.i(tag, "Source URL: '$sourceUrl'")
 
         var initialDownload: DownloadEntity? = null
-        var downloadId: Long = 0L
+        var downloadId = 0L
+        var activeTargetFile: File? = null
 
         try {
-            val sanitizedTitle = title.replace(Regex("[^a-zA-Z0-9.-]"), "_").take(35).ifEmpty { "Track" }
+            val isGenericTitle = title.isBlank() ||
+                title.equals("Downloaded Track", ignoreCase = true) ||
+                title.equals("Downloaded Video", ignoreCase = true) ||
+                title.equals("MeTube Stream", ignoreCase = true)
+
+            val initialSanitizedTitle = title.replace(Regex("[^a-zA-Z0-9.-]"), "_").take(35).ifEmpty { "Track" }
             val qualityClean = formatOption.qualityBadge.replace(Regex("[^a-zA-Z0-9]"), "")
-            val resolvedFormat = formatOption.format.lowercase()
-            val fileName = "${sanitizedTitle}_${qualityClean}_${System.currentTimeMillis()}.$resolvedFormat"
-            val targetFile = File(downloadDir, fileName)
+            val initialExt = if (formatOption.isVideo) "mp4" else "m4a"
+            val initialFile = File(downloadDir, "${initialSanitizedTitle}_${qualityClean}_${System.currentTimeMillis()}.$initialExt")
+            activeTargetFile = initialFile
 
-            val entityTitle = if (formatOption.isVideo) {
-                if (title.contains(formatOption.qualityBadge, ignoreCase = true)) title
-                else "$title [${formatOption.qualityBadge}]"
-            } else if (formatOption == DownloadFormatOption.AUDIO_MP3) {
-                if (title.contains("MP3", ignoreCase = true)) title
-                else "$title [MP3]"
-            } else {
-                title.ifEmpty { "Offline Track" }
-            }
-
-            // Initial Pending download record
             val pendingRecord = DownloadEntity(
-                title = entityTitle,
+                title = formatEntityTitle(title.ifEmpty { "Offline Track" }, formatOption),
                 artist = artist.ifEmpty { "MeTube Download" },
-                duration = duration.ifEmpty { "3:30" },
+                duration = duration.ifEmpty { "0:00" },
                 sourceUrl = sourceUrl,
-                localFilePath = targetFile.absolutePath,
+                localFilePath = initialFile.absolutePath,
                 thumbnailUrl = thumbnailUrl,
                 fileSizeBytes = 0L,
                 status = "DOWNLOADING",
-                progressPercent = 10
+                progressPercent = 5
             )
             initialDownload = pendingRecord
             downloadId = downloadDao.insertDownload(pendingRecord)
-            onProgress(10)
+            onProgress(5)
 
-            // 1. Resolve Stream
-            val resolvedStream = StreamUrlResolver.resolveMediaStream(
+            // 1. Resolve ordered candidate streams
+            val candidates = StreamUrlResolver.resolveMediaStreams(
                 videoPageUrl = sourceUrl,
                 formatOption = formatOption,
                 directStreamUrl = directStreamUrl
             )
 
-            if (resolvedStream == null || resolvedStream.url.isEmpty()) {
-                throw IOException("Could not resolve stream URL for '$title'. Please play the track first so the stream can be captured.")
+            if (candidates.isEmpty()) {
+                throw IOException("Could not resolve stream URL for '${title.ifEmpty { sourceUrl }}'. Play the video/song briefly and retry.")
             }
 
-            android.util.Log.i(tag, "Resolved stream: itag=${resolvedStream.itag}, isMuxed=${resolvedStream.isMuxed}, hasCompanionAudio=${resolvedStream.companionAudioUrl != null}")
+            onProgress(10)
 
-            var downloadSuccess = false
-
-            // 2. Execute Download based on format
-            if (formatOption.isVideo && !resolvedStream.isMuxed && !resolvedStream.companionAudioUrl.isNullOrEmpty()) {
-                // Dual-track download: Video + Companion Audio, then mux together
-                val tempVideo = File(downloadDir, "temp_v_${System.currentTimeMillis()}.${resolvedFormat}")
-                val tempAudio = File(downloadDir, "temp_a_${System.currentTimeMillis()}.m4a")
-
-                try {
-                    android.util.Log.i(tag, "Step 1/3: Downloading video track...")
-                    val videoOk = downloadUrlToFile(resolvedStream.url, tempVideo, 10, 55, onProgress)
-                    if (!videoOk) throw IOException("Failed to download video track")
-
-                    android.util.Log.i(tag, "Step 2/3: Downloading synchronized audio track...")
-                    val audioOk = downloadUrlToFile(resolvedStream.companionAudioUrl, tempAudio, 55, 85, onProgress)
-                    if (!audioOk) throw IOException("Failed to download companion audio track for video")
-
-                    onProgress(90)
-                    android.util.Log.i(tag, "Step 3/3: Muxing video and audio tracks with AndroidMediaMuxer...")
-                    val muxOk = AndroidMediaMuxer.mux(tempVideo, tempAudio, targetFile)
-
-                    if (muxOk && targetFile.exists() && targetFile.length() > 200 * 1024L) {
-                        android.util.Log.i(tag, "HD video with synchronized audio muxed successfully: ${targetFile.length()} bytes")
-                        downloadSuccess = true
-                    } else {
-                        android.util.Log.w(tag, "Muxing failed - checking for muxed stream fallback")
-                    }
-                } finally {
-                    if (tempVideo.exists()) tempVideo.delete()
-                    if (tempAudio.exists()) tempAudio.delete()
-                }
-
-                if (!downloadSuccess) {
-                    // Fallback to muxed stream (itag 18) to guarantee video WITH sound
-                    val videoId = StreamUrlResolver.extractVideoId(sourceUrl)
-                    val muxedFallback = StreamCaptureRegistry.getBestMuxedVideoStream(videoId)
-                    if (!muxedFallback.isNullOrEmpty()) {
-                        android.util.Log.i(tag, "Fallback: Downloading 360p muxed stream with synchronized sound...")
-                        downloadSuccess = downloadUrlToFile(muxedFallback, targetFile, 50, 95, onProgress)
-                    } else {
-                        // Direct video stream download
-                        downloadSuccess = downloadUrlToFile(resolvedStream.url, targetFile, 50, 95, onProgress)
-                    }
-                }
+            // Enrich metadata if manual URL download used generic placeholders
+            val firstMeta = candidates.firstOrNull { !it.title.isNullOrBlank() }
+            val resolvedTitle = if (isGenericTitle && !firstMeta?.title.isNullOrBlank()) {
+                firstMeta!!.title!!
             } else {
-                // Direct single-file download (M4A audio, MP3 audio, or muxed video itag 18/22)
-                android.util.Log.i(tag, "Downloading stream directly to ${targetFile.name}...")
-                downloadSuccess = downloadUrlToFile(resolvedStream.url, targetFile, 15, 95, onProgress)
+                title.ifEmpty { "Offline Track" }
+            }
+            val resolvedArtist = if ((artist.isBlank() || artist.equals("MeTube Offline", ignoreCase = true)) && !firstMeta?.author.isNullOrBlank()) {
+                firstMeta!!.author!!
+            } else {
+                artist.ifEmpty { "MeTube Download" }
+            }
+            val resolvedDuration = if ((duration.isBlank() || duration == "0:00" || duration == "3:30") && (firstMeta?.durationSec ?: 0) > 0) {
+                val secs = firstMeta!!.durationSec
+                String.format("%d:%02d", secs / 60, secs % 60)
+            } else {
+                duration.ifEmpty { "0:00" }
+            }
+            val resolvedThumb = if (thumbnailUrl.isBlank() && !firstMeta?.thumbnailUrl.isNullOrBlank()) {
+                firstMeta!!.thumbnailUrl!!
+            } else {
+                thumbnailUrl
             }
 
-            if (!downloadSuccess || !targetFile.exists() || targetFile.length() < 100 * 1024L) {
-                throw IOException("Download failed or produced invalid file (${targetFile.length()} bytes)")
+            val safeBaseName = resolvedTitle.replace(Regex("[^a-zA-Z0-9.-]"), "_").take(35).ifEmpty { "Track" }
+            val timestamp = System.currentTimeMillis()
+            val entityTitle = formatEntityTitle(resolvedTitle, formatOption)
+
+            var succeededFile: File? = null
+            var succeededFormat = initialExt
+            var lastError = "Stream download failed"
+
+            // 2. Try each resolved candidate stream until one succeeds cleanly
+            for ((index, candidate) in candidates.withIndex()) {
+                android.util.Log.i(
+                    tag,
+                    "Trying candidate ${index + 1}/${candidates.size}: itag=${candidate.itag}, format=${candidate.format}, isMuxed=${candidate.isMuxed}, hasAudio=${candidate.companionAudioUrl != null}"
+                )
+
+                val candidateExt = candidate.format.lowercase().ifEmpty { initialExt }
+                val candidateFile = File(downloadDir, "${safeBaseName}_${qualityClean}_${timestamp}.$candidateExt")
+                activeTargetFile = candidateFile
+
+                if (candidateFile.exists()) candidateFile.delete()
+
+                var candidateOk = false
+
+                if (formatOption.isVideo && !candidate.isMuxed && !candidate.companionAudioUrl.isNullOrEmpty()) {
+                    val tempVideo = File(downloadDir, "temp_v_${timestamp}.$candidateExt")
+                    val tempAudioExt = if (candidateExt == "webm") "webm" else "m4a"
+                    val tempAudio = File(downloadDir, "temp_a_${timestamp}.$tempAudioExt")
+
+                    try {
+                        android.util.Log.i(tag, "Step 1/3: Downloading video track (itag=${candidate.itag})...")
+                        val videoOk = downloadUrlToFile(
+                            streamUrl = candidate.url,
+                            destinationFile = tempVideo,
+                            userAgent = candidate.userAgent,
+                            requiresCookies = candidate.requiresCookies,
+                            startPercent = 10,
+                            endPercent = 55,
+                            onProgress = onProgress
+                        )
+                        if (!videoOk) {
+                            lastError = "Video stream download failed (HTTP error or interrupted)"
+                            continue
+                        }
+
+                        android.util.Log.i(tag, "Step 2/3: Downloading companion audio track...")
+                        val audioOk = downloadUrlToFile(
+                            streamUrl = candidate.companionAudioUrl,
+                            destinationFile = tempAudio,
+                            userAgent = candidate.userAgent,
+                            requiresCookies = candidate.requiresCookies,
+                            startPercent = 55,
+                            endPercent = 85,
+                            onProgress = onProgress
+                        )
+                        if (!audioOk) {
+                            lastError = "Audio track download failed for video"
+                            continue
+                        }
+
+                        onProgress(88)
+                        android.util.Log.i(tag, "Step 3/3: Muxing video and audio tracks...")
+                        val muxOk = AndroidMediaMuxer.mux(tempVideo, tempAudio, candidateFile)
+
+                        if (muxOk && candidateFile.exists() && candidateFile.length() > 4 * 1024L) {
+                            android.util.Log.i(tag, "Muxed video with audio successfully: ${candidateFile.length()} bytes")
+                            candidateOk = true
+                        } else {
+                            lastError = "Media muxing failed for candidate itag=${candidate.itag}"
+                            if (candidateFile.exists()) candidateFile.delete()
+                        }
+                    } finally {
+                        if (tempVideo.exists()) tempVideo.delete()
+                        if (tempAudio.exists()) tempAudio.delete()
+                    }
+                } else {
+                    // Direct single-file download (M4A/WebM audio or muxed MP4 video)
+                    candidateOk = downloadUrlToFile(
+                        streamUrl = candidate.url,
+                        destinationFile = candidateFile,
+                        userAgent = candidate.userAgent,
+                        requiresCookies = candidate.requiresCookies,
+                        startPercent = 12,
+                        endPercent = 94,
+                        onProgress = onProgress
+                    )
+                    if (!candidateOk) {
+                        lastError = "Direct stream download failed (itag=${candidate.itag})"
+                        if (candidateFile.exists()) candidateFile.delete()
+                    }
+                }
+
+                if (candidateOk && candidateFile.exists() && candidateFile.length() > 4 * 1024L) {
+                    succeededFile = candidateFile
+                    succeededFormat = candidateExt
+                    break
+                }
             }
 
-            // Export to public phone storage and MediaStore
-            val publicSavedPath = exportToPhoneStorageAndGallery(
-                sourceFile = targetFile,
-                title = title,
-                artist = artist,
-                format = resolvedFormat,
+            val finalFile = succeededFile
+                ?: throw IOException("$lastError. All ${candidates.size} stream source(s) failed.")
+
+            // Clean up initial placeholder file if extension changed
+            if (initialFile.absolutePath != finalFile.absolutePath && initialFile.exists()) {
+                initialFile.delete()
+            }
+
+            // 3. Export to public phone storage and MediaStore
+            exportToPhoneStorageAndGallery(
+                sourceFile = finalFile,
+                title = resolvedTitle,
+                artist = resolvedArtist,
+                format = succeededFormat,
                 isVideo = isVideo
             )
 
-            val internalPlayablePath = targetFile.absolutePath
             onProgress(100)
 
-            val finalEntity = (initialDownload ?: pendingRecord).copy(
+            val finalEntity = pendingRecord.copy(
                 id = downloadId,
-                localFilePath = internalPlayablePath,
-                fileSizeBytes = targetFile.length(),
+                title = entityTitle,
+                artist = resolvedArtist,
+                duration = resolvedDuration,
+                thumbnailUrl = resolvedThumb,
+                localFilePath = finalFile.absolutePath,
+                fileSizeBytes = finalFile.length(),
                 status = "COMPLETED",
                 progressPercent = 100
             )
             downloadDao.updateDownload(finalEntity)
-            android.util.Log.i(tag, "Download entity saved. Title: '${finalEntity.title}', Path: '$internalPlayablePath', Size: ${formatFileSize(finalEntity.fileSizeBytes)}")
+            android.util.Log.i(tag, "Download COMPLETE: '${finalEntity.title}', Path: '${finalFile.absolutePath}', Size: ${formatFileSize(finalEntity.fileSizeBytes)}")
             android.util.Log.i(tag, "========== DOWNLOAD FINISHED ==========")
 
             Result.success(finalEntity)
         } catch (e: Exception) {
             android.util.Log.e(tag, "Download failed with exception: ${e.message}", e)
             try {
+                if (activeTargetFile?.exists() == true) {
+                    activeTargetFile?.delete()
+                }
                 initialDownload?.let { record ->
                     val failedEntity = record.copy(
                         id = downloadId,
@@ -193,112 +286,344 @@ class OfflineDownloadManager(private val context: Context) {
         }
     }
 
+    private fun formatEntityTitle(baseTitle: String, formatOption: DownloadFormatOption): String {
+        val clean = baseTitle.ifEmpty { "Offline Track" }
+        return if (formatOption.isVideo) {
+            if (clean.contains(formatOption.qualityBadge, ignoreCase = true)) clean
+            else "$clean [${formatOption.qualityBadge}]"
+        } else if (formatOption == DownloadFormatOption.AUDIO_MP3) {
+            if (clean.contains("MP3", ignoreCase = true) || clean.contains("Standard", ignoreCase = true)) clean
+            else "$clean [Audio]"
+        } else {
+            clean
+        }
+    }
+
+    /**
+     * Downloads [streamUrl] to [destinationFile] using chunked Range requests for googlevideo URLs
+     * (with automatic per-chunk retry and full-length verification), falling back to single-shot
+     * streaming when Range is unsupported.
+     */
     private fun downloadUrlToFile(
         streamUrl: String,
         destinationFile: File,
+        userAgent: String,
+        requiresCookies: Boolean,
         startPercent: Int,
         endPercent: Int,
         onProgress: (Int) -> Unit
     ): Boolean {
-        var currentUrl = streamUrl
-        var connection: HttpURLConnection? = null
-        var redirectCount = 0
+        val isGoogleVideo = streamUrl.contains("googlevideo.com", ignoreCase = true)
+        if (isGoogleVideo) {
+            val chunkedResult = downloadChunkedRange(
+                streamUrl = streamUrl,
+                destinationFile = destinationFile,
+                userAgent = userAgent,
+                requiresCookies = requiresCookies,
+                startPercent = startPercent,
+                endPercent = endPercent,
+                onProgress = onProgress
+            )
+            if (chunkedResult == true) return true
+            if (destinationFile.exists()) destinationFile.delete()
+        }
 
-        while (redirectCount < 5) {
-            val urlObj = URL(currentUrl)
-            val sessionCookie = try {
-                android.webkit.CookieManager.getInstance().getCookie(currentUrl)
-                    ?: android.webkit.CookieManager.getInstance().getCookie("https://www.youtube.com")
-            } catch (_: Exception) { null }
+        // Fallback: direct single-request download
+        return downloadSingleRequest(
+            streamUrl = streamUrl,
+            destinationFile = destinationFile,
+            userAgent = userAgent,
+            requiresCookies = requiresCookies,
+            startPercent = startPercent,
+            endPercent = endPercent,
+            onProgress = onProgress
+        )
+    }
 
-            connection = (urlObj.openConnection() as HttpURLConnection).apply {
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-                setRequestProperty("Accept", "*/*")
-                setRequestProperty("Accept-Encoding", "identity")
-                setRequestProperty("Connection", "keep-alive")
-                if (!sessionCookie.isNullOrEmpty()) {
-                    setRequestProperty("Cookie", sessionCookie)
+    /**
+     * Downloads in 2MB HTTP Range chunks to bypass per-request throttling and recover from
+     * transient connection drops. Returns `true` on complete download, `false` on HTTP/stream failure,
+     * or `null` if the server does not support Range requests.
+     */
+    private fun downloadChunkedRange(
+        streamUrl: String,
+        destinationFile: File,
+        userAgent: String,
+        requiresCookies: Boolean,
+        startPercent: Int,
+        endPercent: Int,
+        onProgress: (Int) -> Unit
+    ): Boolean? {
+        val chunkSize = 2L * 1024L * 1024L // 2 MB chunks
+        var offset = 0L
+        var totalSize = -1L
+        var lastReported = startPercent
+
+        FileOutputStream(destinationFile).use { output ->
+            while (totalSize < 0L || offset < totalSize) {
+                val rangeEnd = if (totalSize > 0L) {
+                    minOf(offset + chunkSize - 1L, totalSize - 1L)
+                } else {
+                    offset + chunkSize - 1L
                 }
-                connectTimeout = 20000
-                readTimeout = 30000
-                instanceFollowRedirects = true
-                connect()
-            }
 
-            val code = connection.responseCode
-            if (code in 300..399) {
-                val loc = connection.getHeaderField("Location")
-                if (!loc.isNullOrEmpty()) {
-                    currentUrl = loc
-                    redirectCount++
-                    continue
-                }
-            }
-            break
-        }
+                var chunkOk = false
+                var attempts = 0
+                while (!chunkOk && attempts < 3) {
+                    attempts++
+                    var conn: HttpURLConnection? = null
+                    try {
+                        conn = openConfiguredConnection(
+                            rawUrl = streamUrl,
+                            userAgent = userAgent,
+                            requiresCookies = requiresCookies,
+                            rangeHeader = "bytes=$offset-$rangeEnd"
+                        ) ?: return false
 
-        var finalConnection = connection ?: return false
-        var responseCode = finalConnection.responseCode
-
-        // Retry with Range: bytes=0- if server returns 403 or 416
-        if (responseCode == 403 || responseCode == 416) {
-            try {
-                finalConnection.disconnect()
-                val urlObj = URL(currentUrl)
-                finalConnection = (urlObj.openConnection() as HttpURLConnection).apply {
-                    setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
-                    setRequestProperty("Accept", "*/*")
-                    setRequestProperty("Accept-Encoding", "identity")
-                    setRequestProperty("Range", "bytes=0-")
-                    connectTimeout = 20000
-                    readTimeout = 30000
-                    instanceFollowRedirects = true
-                    connect()
-                }
-                responseCode = finalConnection.responseCode
-            } catch (e: Exception) {
-                android.util.Log.w("YMusicDownloader", "Range header retry exception: ${e.message}")
-            }
-        }
-
-        if (responseCode !in 200..299) {
-            android.util.Log.w("YMusicDownloader", "HTTP $responseCode from $currentUrl")
-            return false
-        }
-
-        val contentType = finalConnection.contentType?.lowercase() ?: ""
-        if (contentType.startsWith("text/") || contentType.contains("html") || contentType.contains("json")) {
-            android.util.Log.w("YMusicDownloader", "Invalid content-type: '$contentType'")
-            return false
-        }
-
-        val totalLength = finalConnection.contentLengthLong
-        var downloadedBytes = 0L
-
-        finalConnection.inputStream.use { input ->
-            FileOutputStream(destinationFile).use { output ->
-                val buffer = ByteArray(65536) // 64KB transfer buffer
-                var read: Int
-                var lastReported = startPercent
-
-                while (input.read(buffer).also { read = it } != -1) {
-                    output.write(buffer, 0, read)
-                    downloadedBytes += read
-
-                    if (totalLength > 0) {
-                        val pct = startPercent + ((downloadedBytes * (endPercent - startPercent)) / totalLength).toInt()
-                        if (pct >= lastReported + 3) {
-                            lastReported = pct
-                            onProgress(pct.coerceIn(startPercent, endPercent))
+                        val code = conn.responseCode
+                        if (code == 200) {
+                            // Server ignored Range and sent full stream
+                            if (offset > 0L) {
+                                return null
+                            }
+                            val contentType = conn.contentType?.lowercase() ?: ""
+                            if (isInvalidContentType(contentType)) return false
+                            val expectedLen = conn.contentLengthLong
+                            var written = 0L
+                            conn.inputStream.use { input ->
+                                val buf = ByteArray(65536)
+                                var read: Int
+                                while (input.read(buf).also { read = it } != -1) {
+                                    output.write(buf, 0, read)
+                                    written += read
+                                    if (expectedLen > 0L) {
+                                        val pct = startPercent + ((written * (endPercent - startPercent)) / expectedLen).toInt()
+                                        if (pct >= lastReported + 3) {
+                                            lastReported = pct
+                                            onProgress(pct.coerceIn(startPercent, endPercent))
+                                        }
+                                    }
+                                }
+                            }
+                            return (expectedLen <= 0L || written == expectedLen) && written > 4 * 1024L
                         }
+
+                        if (code == 416 && offset > 0L && totalSize > 0L && offset >= totalSize) {
+                            return true
+                        }
+                        if (code !in 200..299) {
+                            android.util.Log.w("YMusicDownloader", "Range HTTP $code at offset=$offset (attempt $attempts)")
+                            if (code == 403 || code == 404 || code == 410) return false
+                            continue
+                        }
+
+                        val contentType = conn.contentType?.lowercase() ?: ""
+                        if (isInvalidContentType(contentType)) return false
+
+                        val contentRange = conn.getHeaderField("Content-Range")
+                        val parsedTotal = parseTotalFromContentRange(contentRange)
+                        if (parsedTotal > 0L) {
+                            totalSize = parsedTotal
+                        } else if (totalSize < 0L) {
+                            val clen = conn.contentLengthLong
+                            if (clen > 0L && clen < chunkSize) {
+                                totalSize = offset + clen
+                            }
+                        }
+
+                        var chunkBytes = 0L
+                        conn.inputStream.use { input ->
+                            val buf = ByteArray(65536)
+                            var read: Int
+                            while (input.read(buf).also { read = it } != -1) {
+                                output.write(buf, 0, read)
+                                chunkBytes += read
+                            }
+                        }
+
+                        if (chunkBytes == 0L) {
+                            if (totalSize in 1..offset) return true
+                            return false
+                        }
+
+                        offset += chunkBytes
+                        chunkOk = true
+
+                        if (totalSize > 0L) {
+                            val pct = startPercent + ((offset * (endPercent - startPercent)) / totalSize).toInt()
+                            if (pct >= lastReported + 2 || offset >= totalSize) {
+                                lastReported = pct
+                                onProgress(pct.coerceIn(startPercent, endPercent))
+                            }
+                        }
+                        if (totalSize < 0L && chunkBytes < chunkSize) {
+                            // Reached EOF without Content-Range total
+                            totalSize = offset
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.w("YMusicDownloader", "Chunk download error (attempt $attempts): ${e.message}")
+                    } finally {
+                        try { conn?.disconnect() } catch (_: Throwable) {}
                     }
+                }
+
+                if (!chunkOk) {
+                    return false
                 }
             }
         }
 
         val finalSize = destinationFile.length()
-        android.util.Log.i("YMusicDownloader", "Finished download: ${destinationFile.name} ($finalSize bytes, expected: $totalLength)")
-        return finalSize >= 100 * 1024L
+        val complete = finalSize > 4 * 1024L && (totalSize <= 0L || finalSize >= totalSize)
+        android.util.Log.i("YMusicDownloader", "Chunked download finished: ${destinationFile.name} ($finalSize / $totalSize bytes, complete=$complete)")
+        return complete
+    }
+
+    private fun downloadSingleRequest(
+        streamUrl: String,
+        destinationFile: File,
+        userAgent: String,
+        requiresCookies: Boolean,
+        startPercent: Int,
+        endPercent: Int,
+        onProgress: (Int) -> Unit
+    ): Boolean {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = openConfiguredConnection(
+                rawUrl = streamUrl,
+                userAgent = userAgent,
+                requiresCookies = requiresCookies,
+                rangeHeader = null
+            ) ?: return false
+
+            var code = conn.responseCode
+            if (code == 403 || code == 416) {
+                conn.disconnect()
+                conn = openConfiguredConnection(
+                    rawUrl = streamUrl,
+                    userAgent = userAgent,
+                    requiresCookies = requiresCookies,
+                    rangeHeader = "bytes=0-"
+                ) ?: return false
+                code = conn.responseCode
+            }
+
+            if (code !in 200..299) {
+                android.util.Log.w("YMusicDownloader", "Single-request HTTP $code from ${streamUrl.take(80)}")
+                return false
+            }
+
+            val contentType = conn.contentType?.lowercase() ?: ""
+            if (isInvalidContentType(contentType)) {
+                android.util.Log.w("YMusicDownloader", "Invalid content-type: '$contentType'")
+                return false
+            }
+
+            val totalLength = conn.contentLengthLong
+            var downloadedBytes = 0L
+
+            conn.inputStream.use { input ->
+                FileOutputStream(destinationFile).use { output ->
+                    val buffer = ByteArray(65536)
+                    var read: Int
+                    var lastReported = startPercent
+
+                    while (input.read(buffer).also { read = it } != -1) {
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read
+
+                        if (totalLength > 0L) {
+                            val pct = startPercent + ((downloadedBytes * (endPercent - startPercent)) / totalLength).toInt()
+                            if (pct >= lastReported + 3) {
+                                lastReported = pct
+                                onProgress(pct.coerceIn(startPercent, endPercent))
+                            }
+                        }
+                    }
+                }
+            }
+
+            val finalSize = destinationFile.length()
+            val isComplete = (totalLength <= 0L || finalSize == totalLength) && finalSize > 4 * 1024L
+            android.util.Log.i("YMusicDownloader", "Single download finished: ${destinationFile.name} ($finalSize / $totalLength bytes, complete=$isComplete)")
+            return isComplete
+        } catch (e: Exception) {
+            android.util.Log.w("YMusicDownloader", "Single download exception: ${e.message}")
+            return false
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    private fun openConfiguredConnection(
+        rawUrl: String,
+        userAgent: String,
+        requiresCookies: Boolean,
+        rangeHeader: String?
+    ): HttpURLConnection? {
+        var currentUrl = rawUrl
+        var redirectCount = 0
+
+        while (redirectCount < 5) {
+            val urlObj = URL(currentUrl)
+            val sessionCookie = if (requiresCookies) {
+                try {
+                    android.webkit.CookieManager.getInstance().getCookie(currentUrl)
+                        ?: android.webkit.CookieManager.getInstance().getCookie("https://www.youtube.com")
+                } catch (_: Exception) { null }
+            } else null
+
+            val conn = (urlObj.openConnection() as HttpURLConnection).apply {
+                setRequestProperty("User-Agent", userAgent.ifEmpty { ResolvedMediaStream.DEFAULT_WEB_UA })
+                setRequestProperty("Accept", "*/*")
+                setRequestProperty("Accept-Encoding", "identity")
+                setRequestProperty("Connection", "keep-alive")
+                if (requiresCookies) {
+                    setRequestProperty("Origin", "https://www.youtube.com")
+                    setRequestProperty("Referer", "https://www.youtube.com/")
+                }
+                if (!sessionCookie.isNullOrEmpty()) {
+                    setRequestProperty("Cookie", sessionCookie)
+                }
+                if (!rangeHeader.isNullOrEmpty()) {
+                    setRequestProperty("Range", rangeHeader)
+                }
+                connectTimeout = 20000
+                readTimeout = 30000
+                instanceFollowRedirects = false
+                connect()
+            }
+
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (!loc.isNullOrEmpty()) {
+                    currentUrl = URL(urlObj, loc).toString()
+                    redirectCount++
+                    continue
+                }
+                return null
+            }
+            return conn
+        }
+        return null
+    }
+
+    private fun isInvalidContentType(contentType: String): Boolean {
+        return contentType.startsWith("text/") ||
+            contentType.contains("html") ||
+            contentType.contains("json") ||
+            contentType.contains("xml")
+    }
+
+    private fun parseTotalFromContentRange(header: String?): Long {
+        if (header.isNullOrBlank()) return -1L
+        val slashIdx = header.lastIndexOf('/')
+        if (slashIdx == -1 || slashIdx >= header.length - 1) return -1L
+        val totalPart = header.substring(slashIdx + 1).trim()
+        return if (totalPart == "*") -1L else (totalPart.toLongOrNull() ?: -1L)
     }
 
     private fun exportToPhoneStorageAndGallery(
@@ -310,8 +635,7 @@ class OfflineDownloadManager(private val context: Context) {
     ): String {
         var finalExportedPath = sourceFile.absolutePath
         val tag = "YMusicDownloader"
-        val pathsToScan = mutableListOf<String>()
-        pathsToScan.add(sourceFile.absolutePath)
+        val publicPathsToScan = mutableListOf<String>()
 
         try {
             val mimeType = if (isVideo) {
@@ -328,35 +652,7 @@ class OfflineDownloadManager(private val context: Context) {
 
             val displayName = sourceFile.name
 
-            // 1. Direct Public Storage Saving (Movies/MeTube or Music/MeTube)
-            try {
-                val primaryDirType = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_MUSIC
-                val primaryBase = Environment.getExternalStoragePublicDirectory(primaryDirType)
-                val primaryAppDir = File(primaryBase, "MeTube")
-                if (!primaryAppDir.exists()) primaryAppDir.mkdirs()
-                val primaryFile = File(primaryAppDir, displayName)
-                sourceFile.copyTo(primaryFile, overwrite = true)
-                finalExportedPath = primaryFile.absolutePath
-                pathsToScan.add(primaryFile.absolutePath)
-                android.util.Log.i(tag, "Exported directly to public storage: ${primaryFile.absolutePath}")
-            } catch (e: Exception) {
-                android.util.Log.w(tag, "Direct primary storage export note: ${e.message}")
-            }
-
-            // Also copy into public Downloads folder
-            try {
-                val downloadsBase = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                val downloadsAppDir = File(downloadsBase, "MeTube")
-                if (!downloadsAppDir.exists()) downloadsAppDir.mkdirs()
-                val downloadsFile = File(downloadsAppDir, displayName)
-                sourceFile.copyTo(downloadsFile, overwrite = true)
-                pathsToScan.add(downloadsFile.absolutePath)
-                android.util.Log.i(tag, "Exported to public Downloads folder: ${downloadsFile.absolutePath}")
-            } catch (e: Exception) {
-                android.util.Log.w(tag, "Downloads folder direct export note: ${e.message}")
-            }
-
-            // 2. Insert into Android MediaStore
+            // On Android 10+ (Q+), MediaStore is the canonical public export mechanism.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 try {
                     val collection = if (isVideo) {
@@ -392,40 +688,37 @@ class OfflineDownloadManager(private val context: Context) {
                         values.clear()
                         values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                         context.contentResolver.update(uri, values, null, null)
-                        android.util.Log.i(tag, "Exported to system MediaStore successfully: $uri ($displayName)")
-
-                        try {
-                            val proj = arrayOf(MediaStore.MediaColumns.DATA)
-                            context.contentResolver.query(uri, proj, null, null, null)?.use { cursor ->
-                                if (cursor.moveToFirst()) {
-                                    val idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
-                                    if (idx != -1) {
-                                        val dataPath = cursor.getString(idx)
-                                        if (!dataPath.isNullOrEmpty()) {
-                                            finalExportedPath = dataPath
-                                            pathsToScan.add(dataPath)
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
+                        android.util.Log.i(tag, "Exported to MediaStore: $uri ($displayName)")
                     }
                 } catch (e: Exception) {
-                    android.util.Log.e(tag, "MediaStore primary insert error: ${e.message}")
+                    android.util.Log.e(tag, "MediaStore insert error: ${e.message}")
+                }
+            } else {
+                // Legacy Android (< 10): copy directly to public Movies/MeTube or Music/MeTube
+                try {
+                    val primaryDirType = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_MUSIC
+                    @Suppress("DEPRECATION")
+                    val primaryBase = Environment.getExternalStoragePublicDirectory(primaryDirType)
+                    val primaryAppDir = File(primaryBase, "MeTube")
+                    if (!primaryAppDir.exists()) primaryAppDir.mkdirs()
+                    val primaryFile = File(primaryAppDir, displayName)
+                    sourceFile.copyTo(primaryFile, overwrite = true)
+                    finalExportedPath = primaryFile.absolutePath
+                    publicPathsToScan.add(primaryFile.absolutePath)
+                } catch (e: Exception) {
+                    android.util.Log.w(tag, "Legacy primary storage export note: ${e.message}")
+                }
+
+                if (publicPathsToScan.isNotEmpty()) {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        publicPathsToScan.toTypedArray(),
+                        Array(publicPathsToScan.size) { mimeType }
+                    ) { path, scannedUri ->
+                        android.util.Log.i(tag, "MediaScanner registered file: $path -> $scannedUri")
+                    }
                 }
             }
-
-            // 3. Trigger Android MediaScannerConnection
-            MediaScannerConnection.scanFile(
-                context,
-                pathsToScan.distinct().toTypedArray(),
-                Array(pathsToScan.distinct().size) { mimeType }
-            ) { path, scannedUri ->
-                android.util.Log.i(tag, "MediaScanner registered file: $path -> $scannedUri")
-            }
-
         } catch (e: Exception) {
             android.util.Log.e(tag, "Failed exportToPhoneStorageAndGallery: ${e.message}", e)
         }
